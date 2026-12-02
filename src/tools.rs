@@ -62,6 +62,12 @@ pub trait Tool: Send + Sync + 'static {
     fn strict(&self) -> bool {
         false
     }
+
+    /// Whether this call needs the user's approval first: `Approvable::shouldRequestApproval()`.
+    /// `None`, the default, runs it.
+    fn needs_approval(&self, _request: &Request) -> Option<crate::approvals::Approval> {
+        None
+    }
 }
 
 /// The last segment of a type's path, without generic arguments.
@@ -77,9 +83,14 @@ pub(crate) trait DynTool: Send + Sync {
     fn handle(&self, request: Request) -> BoxFuture<'_, laravel::Result<String>>;
     fn schema(&self, schema: &JsonSchema) -> Properties;
     fn strict(&self) -> bool;
+    fn needs_approval(&self, request: &Request) -> Option<crate::approvals::Approval>;
 }
 
 impl<T: Tool> DynTool for T {
+    fn needs_approval(&self, request: &Request) -> Option<crate::approvals::Approval> {
+        Tool::needs_approval(self, request)
+    }
+
     fn name(&self) -> String {
         Tool::name(self)
     }
@@ -162,6 +173,15 @@ impl Request {
     pub fn new(arguments: Map<String, Value>) -> Self {
         Self {
             arguments,
+            ..Self::default()
+        }
+    }
+
+    /// The request for a tool call.
+    pub(crate) fn for_call(arguments: Map<String, Value>, tool_call_id: &str) -> Self {
+        Self {
+            arguments,
+            tool_call_id: Some(tool_call_id.to_owned()),
             ..Self::default()
         }
     }

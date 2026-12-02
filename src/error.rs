@@ -47,6 +47,9 @@ pub enum AiError {
     #[error("{0}")]
     InvalidArgument(String),
 
+    /// The approval decisions don't fit the pending tool calls: `ApprovalMismatchException`.
+    #[error("{0}")]
+    ApprovalMismatch(String),
     /// The operation isn't supported: PHP's `LogicException` and `RuntimeException`.
     #[error("{0}")]
     Unsupported(String),

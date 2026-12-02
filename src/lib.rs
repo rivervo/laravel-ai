@@ -4,6 +4,7 @@
 //! See the [README](https://github.com/rivervo/laravel-ai) for the guide.
 
 mod agent;
+pub mod approvals;
 pub mod broadcasting;
 mod config;
 pub mod conversations;

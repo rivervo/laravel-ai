@@ -147,7 +147,20 @@ pub trait Agent: Send + Sync + 'static {
             timeout: None,
             providers: None,
             invocation_id: None,
+            decisions: None,
         }
+    }
+
+    /// Continues a run paused for tool approvals with the user's decisions: `prompt($decisions)`.
+    /// The paused turn comes from the remembered conversation, or from
+    /// [`messages`](Self::messages).
+    fn resume(&self, decisions: crate::approvals::Decisions) -> PendingPrompt<'_, Self>
+    where
+        Self: Sized,
+    {
+        let mut pending = self.prompt("");
+        pending.decisions = Some(decisions);
+        pending
     }
 
     /// Streams the answer to a prompt: `stream($prompt)`. Return it from a route for server-sent
@@ -203,6 +216,7 @@ pub struct PendingPrompt<'a, A: Agent> {
     timeout: Option<u64>,
     providers: Option<Vec<(String, Option<String>)>>,
     invocation_id: Option<String>,
+    decisions: Option<crate::approvals::Decisions>,
 }
 
 impl<A: Agent> PendingPrompt<'_, A> {
@@ -317,6 +331,7 @@ impl<A: Agent> PendingPrompt<'_, A> {
             timeout: self.timeout,
             providers: None,
             invocation_id: Some(invocation_id.to_owned()),
+            decisions: self.decisions.clone(),
         }
     }
 
@@ -484,6 +499,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         .clone()
         .unwrap_or_else(|| laravel::str::uuid7().to_string());
     let agent_name = type_name::<A>().to_owned();
+    let decisions = pending.decisions.clone();
 
     let prompt = AgentPrompt {
         agent: agent_name.clone(),
@@ -496,29 +512,34 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
 
     let (history, turn) = crate::conversations::begin(agent.conversation(), agent.max_conversation_messages()).await?;
     let agent_class = agent_name.clone();
-    let remember = async |response: &mut AgentResponse, faked: bool, error: Option<&str>| -> laravel::Result<()> {
+    let resuming = decisions.is_some();
+    let remember = async |response: &mut AgentResponse,
+                          faked: bool,
+                          error: Option<&str>,
+                          approval_results: &[ToolResult]|
+           -> laravel::Result<()> {
         if let (Some(state), Some(turn)) = (agent.conversation(), turn.as_ref()) {
-            response.conversation_id = crate::conversations::remember(
-                state,
-                turn,
-                &agent_class,
-                provider.name(),
-                &pending.prompt,
-                &response.text,
-                &response.steps,
-                &response.usage,
-                &response.meta,
-                response.structured.is_some(),
-                error,
-                faked,
-            )
-            .await?;
+            response.conversation_id = if resuming {
+                crate::conversations::remember_resumed(state, approval_results, response, error).await?
+            } else {
+                crate::conversations::remember(
+                    state,
+                    turn,
+                    &agent_class,
+                    provider.name(),
+                    &pending.prompt,
+                    response,
+                    error,
+                    faked,
+                )
+                .await?
+            };
         }
         Ok(())
     };
 
-    if let Some(mut response) = fake_response::<A>(&prompt, schema.as_ref(), &invocation_id) {
-        remember(&mut response, true, None).await?;
+    if !resuming && let Some(mut response) = fake_response::<A>(&prompt, schema.as_ref(), &invocation_id) {
+        remember(&mut response, true, None, &[]).await?;
         return Ok(response);
     }
 
@@ -545,11 +566,38 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
 
     let mut messages = history;
     messages.extend(agent.messages());
-    messages.push(Message::user(pending.prompt.clone()));
 
     let mut steps: Vec<Step> = Vec::new();
     let mut usage = TextUsage::default();
     let mut last = gateway::StepResponse::default();
+    let mut pending_approvals: Vec<crate::approvals::PendingApproval> = Vec::new();
+    let mut approval_results: Vec<ToolResult> = Vec::new();
+
+    match &decisions {
+        Some(decisions) => {
+            // `resumeFromApproval()`: the decided calls run or are denied, then the loop goes on
+            // unless a call was rejected without a message for the model.
+            let (results, should_continue) =
+                resolve_approvals(&tools, &mut messages, decisions, &invocation_id, &agent_name).await?;
+            approval_results = results;
+            if !should_continue {
+                let mut response = AgentResponse {
+                    invocation_id: invocation_id.clone(),
+                    text: String::new(),
+                    usage,
+                    meta: Meta::new(provider.name(), &model),
+                    steps,
+                    structured: None,
+                    conversation_id: None,
+                    pending_approvals,
+                    approval_results: approval_results.clone(),
+                };
+                remember(&mut response, false, None, &approval_results).await?;
+                return Ok(response);
+            }
+        }
+        None => messages.push(Message::user(pending.prompt.clone())),
+    }
 
     for step_number in 0..max_steps {
         let request = StepRequest {
@@ -570,7 +618,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
             Ok(response) => response,
             Err(error) => {
                 // `rememberFailedTurn()`: a turn that completed steps is kept, failed.
-                if !steps.is_empty() {
+                if !steps.is_empty() || resuming {
                     let mut failed = AgentResponse {
                         invocation_id: invocation_id.clone(),
                         text: last.text.clone(),
@@ -579,8 +627,10 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
                         steps: steps.clone(),
                         structured: None,
                         conversation_id: None,
+                        pending_approvals: Vec::new(),
+                        approval_results: Vec::new(),
                     };
-                    remember(&mut failed, false, Some(&error.to_string())).await?;
+                    remember(&mut failed, false, Some(&error.to_string()), &approval_results).await?;
                 }
                 return Err(error);
             }
@@ -591,6 +641,19 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         let mut results = Vec::new();
         if wants_tools {
             for call in &response.tool_calls {
+                // `resolveToolCalls()`: a call whose tool asks for approval waits for the user.
+                if let Some(tool) = tools.find(&call.name)
+                    && let Some(approval) =
+                        tool.needs_approval(&crate::tools::Request::for_call(call.arguments.clone(), &call.id))
+                {
+                    pending_approvals.push(crate::approvals::PendingApproval {
+                        id: call.id.clone(),
+                        tool: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        reason: approval.reason,
+                    });
+                    continue;
+                }
                 results.push(invoke_tool(&tools, call, &invocation_id, &agent_name).await?);
             }
         }
@@ -606,7 +669,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
             replay_blocks: response.replay_blocks.clone(),
         });
 
-        let done = !wants_tools || step_number + 1 >= max_steps;
+        let done = !wants_tools || step_number + 1 >= max_steps || !pending_approvals.is_empty();
         messages.push(Message::Assistant {
             content: response.text.clone(),
             tool_calls: response.tool_calls.clone(),
@@ -628,8 +691,10 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         steps,
         structured: schema.as_ref().map(|_| last.structured.clone().unwrap_or_default()),
         conversation_id: None,
+        pending_approvals,
+        approval_results: approval_results.clone(),
     };
-    remember(&mut response, false, None).await?;
+    remember(&mut response, false, None, &approval_results).await?;
     events::dispatch(AgentPrompted {
         invocation_id,
         prompt,
@@ -637,6 +702,120 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     })
     .await?;
     Ok(response)
+}
+
+/// The latest assistant turn's tool calls that no result answers yet: `pendingToolCalls()`.
+fn pending_tool_calls(messages: &[Message]) -> Vec<crate::data::ToolCall> {
+    let Some(position) = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::Assistant { .. }))
+    else {
+        return Vec::new();
+    };
+    let Message::Assistant { tool_calls, .. } = &messages[position] else {
+        return Vec::new();
+    };
+    let answered: Vec<&str> = messages[position + 1..]
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult { tool_results } => Some(tool_results),
+            _ => None,
+        })
+        .flatten()
+        .map(|result| result.id.as_str())
+        .collect();
+    tool_calls
+        .iter()
+        .filter(|call| !answered.contains(&call.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `validateApproval()` and `resolveApprovalResults()`: checks the decisions against the pending
+/// calls, runs the approved ones and denies the rejected ones, and appends their results.
+async fn resolve_approvals(
+    tools: &Tools,
+    messages: &mut Vec<Message>,
+    decisions: &crate::approvals::Decisions,
+    invocation_id: &str,
+    agent_name: &str,
+) -> laravel::Result<(Vec<ToolResult>, bool)> {
+    use crate::approvals::Decision;
+
+    let pending = pending_tool_calls(messages);
+    if pending.is_empty() {
+        return Err(crate::error::AiError::ApprovalMismatch("There are no tool calls pending approval.".into()).into());
+    }
+    let gated: Vec<&crate::data::ToolCall> = pending
+        .iter()
+        .filter(|call| {
+            tools.find(&call.name).is_some_and(|tool| {
+                tool.needs_approval(&crate::tools::Request::for_call(call.arguments.clone(), &call.id))
+                    .is_some()
+            })
+        })
+        .collect();
+    let unknown = decisions.ids().any(|id| !pending.iter().any(|call| &call.id == id));
+    let missing = !decisions.has_wildcard() && gated.iter().any(|call| decisions.get(&call.id).is_none());
+    if unknown || missing {
+        return Err(crate::error::AiError::ApprovalMismatch(
+            "Approval decisions do not match the pending tool calls.".into(),
+        )
+        .into());
+    }
+
+    let mut results = Vec::new();
+    let mut bare_rejection = false;
+    for call in &pending {
+        let tool = tools.find(&call.name);
+        let approvable = gated.iter().any(|gated| gated.id == call.id);
+        let decision = if tool.is_some() && !approvable {
+            Decision::Reject(Some(
+                "This tool call was not executed because it was not pending approval.".into(),
+            ))
+        } else {
+            decisions.decision_for(&call.id)
+        };
+        match decision {
+            Decision::Reject(result) => {
+                bare_rejection |= result.is_none();
+                results.push(ToolResult {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    result: Value::String(result.unwrap_or_else(|| "The user rejected this tool call.".into())),
+                    result_id: call.result_id.clone(),
+                    denied: true,
+                    failed: false,
+                });
+            }
+            Decision::Approve | Decision::Edit(_) => {
+                if tool.is_none() {
+                    return Err(crate::error::AiError::NoSuchTool(call.name.clone()).into());
+                }
+                let mut call = call.clone();
+                if let Decision::Edit(arguments) = decision {
+                    call.arguments = arguments;
+                }
+                let mut result = invoke_tool(tools, &call, invocation_id, agent_name).await?;
+                if result.failed {
+                    result.result = Value::String(format!(
+                        "The tool call failed: {}",
+                        result.result.as_str().unwrap_or_default()
+                    ));
+                }
+                results.push(result);
+            }
+        }
+    }
+
+    match messages.last_mut() {
+        Some(Message::ToolResult { tool_results }) => tool_results.extend(results.clone()),
+        _ => messages.push(Message::ToolResult {
+            tool_results: results.clone(),
+        }),
+    }
+    Ok((results, !bare_rejection))
 }
 
 /// `StreamsText::stream()` and `TextGenerationLoop::stream()`.
@@ -693,27 +872,48 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         let provider_name = provider.name().to_owned();
         let prompt_text = prompt_text.clone();
         let turn = turn.clone();
-        move |response: StreamedAgentResponse, faked: bool, error: Option<String>| {
+        let resuming = pending.decisions.is_some();
+        move |response: StreamedAgentResponse,
+              faked: bool,
+              error: Option<String>,
+              approvals: Vec<crate::approvals::PendingApproval>,
+              resumed: Vec<ToolResult>| {
             let (state, turn) = (state.clone(), turn.clone());
             let (agent_class, provider_name, prompt_text) =
                 (agent_class.clone(), provider_name.clone(), prompt_text.clone());
             async move {
                 if let (Some(state), Some(turn)) = (state, turn) {
-                    crate::conversations::remember(
-                        &state,
-                        &turn,
-                        &agent_class,
-                        &provider_name,
-                        &prompt_text,
-                        &response.text,
-                        &response.steps,
-                        &response.usage,
-                        &response.meta,
-                        false,
-                        error.as_deref(),
-                        faked,
-                    )
-                    .await?;
+                    if resuming {
+                        let answer = AgentResponse {
+                            invocation_id: response.invocation_id.clone(),
+                            text: response.text.clone(),
+                            usage: response.usage,
+                            meta: response.meta.clone(),
+                            steps: response.steps.clone(),
+                            structured: None,
+                            conversation_id: None,
+                            pending_approvals: approvals,
+                            approval_results: resumed.clone(),
+                        };
+                        crate::conversations::remember_resumed(&state, &resumed, &answer, error.as_deref()).await?;
+                    } else {
+                        crate::conversations::remember_parts(
+                            &state,
+                            &turn,
+                            &agent_class,
+                            &provider_name,
+                            &prompt_text,
+                            &response.text,
+                            &response.steps,
+                            &response.usage,
+                            &response.meta,
+                            false,
+                            error.as_deref(),
+                            faked,
+                            &approvals,
+                        )
+                        .await?;
+                    }
                 }
                 laravel::Result::Ok(())
             }
@@ -757,7 +957,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
             for streamed in all.clone() {
                 yield Ok::<StreamEvent, laravel::Error>(streamed);
             }
-            if let Err(error) = remember(StreamedAgentResponse::from_events(id.clone(), all, fake_meta), true, None).await {
+            if let Err(error) = remember(StreamedAgentResponse::from_events(id.clone(), all, fake_meta), true, None, Vec::new(), Vec::new()).await {
                 yield Err(error);
             }
         };
@@ -798,6 +998,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
 
     let id = invocation_id.clone();
     let stream_meta = meta.clone();
+    let decisions = pending.decisions.clone();
     let events = async_stream::try_stream! {
         events::dispatch(crate::events::StreamingAgent { invocation_id: id.clone(), prompt: prompt.clone() }).await?;
         let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
@@ -807,7 +1008,38 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         let mut final_reason: Option<FinishReason> = None;
         let mut messages = crate::conversations::history(state.as_ref(), max_messages).await?;
         messages.extend(agent_messages);
-        messages.push(Message::user(prompt_text.clone()));
+        let mut pending_approvals: Vec<crate::approvals::PendingApproval> = Vec::new();
+        let mut approval_results: Vec<ToolResult> = Vec::new();
+        match &decisions {
+            Some(decisions) => {
+                let (results, should_continue) = resolve_approvals(&tools, &mut messages, decisions, &id, &agent_name).await?;
+                for result in &results {
+                    let streamed = event(StreamEventKind::ToolResult {
+                        successful: result.successful(),
+                        error: result.error().map(str::to_owned),
+                        denied: result.denied,
+                        preliminary: false,
+                        tool_result: result.clone(),
+                    });
+                    all.push(streamed.clone());
+                    yield streamed;
+                }
+                approval_results = results;
+                if !should_continue {
+                    let end = event(StreamEventKind::StreamEnd {
+                        reason: FinishReason::Stop.as_str().to_owned(),
+                        usage: TextUsage::default(),
+                        steps: Vec::new(),
+                    });
+                    all.push(end.clone());
+                    yield end;
+                    let response = StreamedAgentResponse::from_events(id.clone(), all, stream_meta.clone());
+                    remember_streamed(response, false, None, Vec::new(), approval_results).await?;
+                    return;
+                }
+            }
+            None => messages.push(Message::user(prompt_text.clone())),
+        }
 
         for step_number in 0..max_steps {
             let is_final_step = step_number + 1 >= max_steps;
@@ -851,7 +1083,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                 if !steps.is_empty() {
                     let mut partial = StreamedAgentResponse::from_events(id.clone(), all.clone(), stream_meta.clone());
                     partial.steps = steps.clone();
-                    remember_streamed(partial, false, Some(message.clone())).await?;
+                    remember_streamed(partial, false, Some(message.clone()), Vec::new(), Vec::new()).await?;
                 }
                 Err(crate::error::AiError::Stream(message))?;
                 return;
@@ -878,6 +1110,17 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
             let mut tool_results = Vec::new();
             if wants_tools {
                 for call in &result.tool_calls {
+                    if let Some(tool) = tools.find(&call.name)
+                        && let Some(approval) = tool.needs_approval(&crate::tools::Request::for_call(call.arguments.clone(), &call.id))
+                    {
+                        pending_approvals.push(crate::approvals::PendingApproval {
+                            id: call.id.clone(),
+                            tool: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            reason: approval.reason,
+                        });
+                        continue;
+                    }
                     let tool_result = invoke_tool(&tools, call, &id, &agent_name).await?;
                     let streamed = event(StreamEventKind::ToolResult {
                         successful: tool_result.successful(),
@@ -908,6 +1151,14 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                 replay_blocks: result.replay_blocks.clone(),
                 replay_blocks_provider: Some(base.provider.driver().to_owned()),
             });
+            if !pending_approvals.is_empty() {
+                let request = event(StreamEventKind::ToolApprovalRequest {
+                    approvals: pending_approvals.iter().map(crate::approvals::PendingApproval::to_json).collect(),
+                });
+                all.push(request.clone());
+                yield request;
+                break;
+            }
             if tool_results.is_empty() && result.finish_reason != FinishReason::Continue {
                 break;
             }
@@ -925,7 +1176,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         yield end;
 
         let response = StreamedAgentResponse::from_events(id.clone(), all, stream_meta);
-        remember_streamed(response.clone(), false, None).await?;
+        remember_streamed(response.clone(), false, None, pending_approvals, approval_results).await?;
         events::dispatch(crate::events::AgentStreamed { invocation_id: id.clone(), prompt: prompt.clone(), response }).await?;
     };
 
@@ -1040,6 +1291,8 @@ fn fake_response<A: Agent>(
         }],
         structured: structured.or_else(|| schema.map(|_| serde_json::Map::new())),
         conversation_id: None,
+        pending_approvals: Vec::new(),
+        approval_results: Vec::new(),
     })
 }
 

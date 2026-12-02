@@ -31,11 +31,21 @@ pub struct AgentResponse {
     pub structured: Option<Map<String, Value>>,
     /// The conversation the answer was stored in, for an agent that remembers conversations.
     pub conversation_id: Option<String>,
+    /// The tool calls waiting for the user's approval: `pendingApprovals`.
+    pub pending_approvals: Vec<crate::approvals::PendingApproval>,
+    /// The results of the calls the user decided about, for a resumed run.
+    pub approval_results: Vec<ToolResult>,
 }
 
 static NULL: Value = Value::Null;
 
 impl AgentResponse {
+    /// Whether tool calls wait for approval: `hasPendingApprovals()`.
+    #[must_use]
+    pub fn has_pending_approvals(&self) -> bool {
+        !self.pending_approvals.is_empty()
+    }
+
     /// The tool calls of every step.
     #[must_use]
     pub fn tool_calls(&self) -> Vec<ToolCall> {

@@ -286,8 +286,24 @@ pub(crate) async fn store_user_message(
     Ok(id)
 }
 
-/// `toolCallsFor()`: each call with its result, without the reasoning keys.
-fn tool_calls_for(calls: &[ToolCall], results: &[ToolResult]) -> Vec<Value> {
+/// `statusFor()`.
+fn status_for(error: Option<&str>, pending: &[crate::approvals::PendingApproval]) -> &'static str {
+    if error.is_some() {
+        "failed"
+    } else if !pending.is_empty() {
+        "paused"
+    } else {
+        "completed"
+    }
+}
+
+/// `toolCallsFor()`: each call with its result and, for a call waiting for approval, its
+/// reason, without the reasoning keys.
+fn tool_calls_for(
+    calls: &[ToolCall],
+    results: &[ToolResult],
+    pending: &[crate::approvals::PendingApproval],
+) -> Vec<Value> {
     calls
         .iter()
         .map(|call| {
@@ -298,6 +314,9 @@ fn tool_calls_for(calls: &[ToolCall], results: &[ToolResult]) -> Vec<Value> {
             stored.insert("result_id".into(), json!(call.result_id));
             if let Some(signature) = &call.thought_signature {
                 stored.insert("thought_signature".into(), json!(signature));
+            }
+            if let Some(approval) = pending.iter().find(|approval| approval.id == call.id) {
+                stored.insert("approval_reason".into(), json!(approval.reason));
             }
             if let Some(result) = results.iter().find(|result| result.id == call.id) {
                 stored.insert("result".into(), result.result.clone());
@@ -342,6 +361,7 @@ pub(crate) async fn store_assistant_message(
     meta: &Meta,
     structured: bool,
     error: Option<&str>,
+    pending: &[crate::approvals::PendingApproval],
 ) -> laravel::Result<String> {
     let id = laravel::str::uuid7().to_string();
     let stored_steps: Vec<Value> = if steps.is_empty() {
@@ -354,7 +374,7 @@ pub(crate) async fn store_assistant_message(
             .map(|step| {
                 json!({
                     "content": step.text,
-                    "tool_calls": tool_calls_for(&step.tool_calls, &step.tool_results),
+                    "tool_calls": tool_calls_for(&step.tool_calls, &step.tool_results, pending),
                     "reasoning": step.reasoning,
                     "replay_blocks": [],
                     "provider_tool_calls": [],
@@ -371,7 +391,7 @@ pub(crate) async fn store_assistant_message(
     if let Some(error) = error {
         meta["error"] = json!(error);
     }
-    let status = if error.is_some() { "failed" } else { "completed" };
+    let status = status_for(error, pending);
     messages()
         .insert(
             message_row(&id, conversation_id, participant, agent, "assistant")
@@ -414,9 +434,12 @@ pub(crate) async fn latest_messages(conversation_id: &str, limit: usize) -> lara
         for step in steps {
             let content = step["content"].as_str().unwrap_or_default().to_owned();
             let all_calls = step["tool_calls"].as_array().cloned().unwrap_or_default();
+            let paused = status == "paused";
             let replayed: Vec<&Value> = all_calls
                 .iter()
-                .filter(|call| failed || call.get("result").is_some())
+                .filter(|call| {
+                    failed || call.get("result").is_some() || (paused && call.get("approval_reason").is_some())
+                })
                 .collect();
             let tool_calls: Vec<ToolCall> = replayed
                 .iter()
@@ -433,6 +456,7 @@ pub(crate) async fn latest_messages(conversation_id: &str, limit: usize) -> lara
                 .collect();
             let tool_results: Vec<ToolResult> = replayed
                 .iter()
+                .filter(|call| failed || call.get("result").is_some())
                 .map(|call| ToolResult {
                     id: call["id"].as_str().unwrap_or_default().to_owned(),
                     name: call["name"].as_str().unwrap_or_default().to_owned(),
@@ -553,6 +577,36 @@ pub(crate) async fn remember(
     agent: &str,
     provider: &str,
     prompt: &str,
+    response: &crate::responses::AgentResponse,
+    error: Option<&str>,
+    faked: bool,
+) -> laravel::Result<Option<String>> {
+    remember_parts(
+        state,
+        turn,
+        agent,
+        provider,
+        prompt,
+        &response.text,
+        &response.steps,
+        &response.usage,
+        &response.meta,
+        response.structured.is_some(),
+        error,
+        faked,
+        &response.pending_approvals,
+    )
+    .await
+}
+
+/// Records a turn from its parts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remember_parts(
+    state: &ConversationState,
+    turn: &Turn,
+    agent: &str,
+    provider: &str,
+    prompt: &str,
     text: &str,
     steps: &[Step],
     usage: &TextUsage,
@@ -560,8 +614,9 @@ pub(crate) async fn remember(
     structured: bool,
     error: Option<&str>,
     faked: bool,
+    pending: &[crate::approvals::PendingApproval],
 ) -> laravel::Result<Option<String>> {
-    if !turn.remembers {
+    if !(turn.remembers || !pending.is_empty()) {
         return Ok(None);
     }
     let participant = turn.participant.as_ref();
@@ -582,8 +637,85 @@ pub(crate) async fn remember(
         meta,
         structured,
         error,
+        pending,
     )
     .await?;
+    Ok(Some(conversation_id))
+}
+
+/// Records a resumed turn into the paused row it continues: `storeApprovalResults()` and
+/// `resumePausedRow()`. The decided calls get their results, the new steps are appended, and the
+/// row's usage, content and status are updated.
+pub(crate) async fn remember_resumed(
+    state: &ConversationState,
+    approval_results: &[ToolResult],
+    response: &crate::responses::AgentResponse,
+    error: Option<&str>,
+) -> laravel::Result<Option<String>> {
+    let Some(conversation_id) = state.current() else {
+        return Ok(None);
+    };
+    let paused: Option<(String, String, String, String)> = messages()
+        .filter(col("conversation_id").eq(conversation_id.clone()))
+        .filter(col("role").eq("assistant"))
+        .filter(col("status").eq("paused"))
+        .order_by(col("id").desc())
+        .select([col("id"), col("content"), col("steps"), col("usage")])
+        .first()
+        .await?;
+    let Some((row_id, old_content, old_steps, old_usage)) = paused else {
+        return Ok(Some(conversation_id));
+    };
+    let mut steps: Vec<Value> = serde_json::from_str::<Value>(&old_steps)
+        .ok()
+        .and_then(|steps| steps.as_array().cloned())
+        .unwrap_or_default();
+    for step in &mut steps {
+        if let Some(calls) = step["tool_calls"].as_array_mut() {
+            for call in calls {
+                if let Some(result) = approval_results.iter().find(|result| call["id"] == json!(result.id)) {
+                    call["arguments"] = Value::Object(result.arguments.clone());
+                    call["result"] = result.result.clone();
+                    call["denied"] = json!(result.denied);
+                    call["failed"] = json!(result.failed);
+                }
+            }
+        }
+    }
+    for step in &response.steps {
+        steps.push(json!({
+            "content": step.text,
+            "tool_calls": tool_calls_for(&step.tool_calls, &step.tool_results, &response.pending_approvals),
+            "reasoning": step.reasoning,
+            "replay_blocks": [],
+            "provider_tool_calls": [],
+        }));
+    }
+    let mut content = content_for(&steps);
+    if content.trim().is_empty() {
+        content = old_content;
+    }
+    let previous: TextUsage = serde_json::from_str(&old_usage).unwrap_or_default();
+    let mut meta = serde_json::to_value(&response.meta).unwrap_or_else(|_| json!({}));
+    if let Some(error) = error {
+        meta["error"] = json!(error);
+    }
+    messages()
+        .filter(col("id").eq(row_id))
+        .update(
+            Values::new()
+                .set("content", content)
+                .set("steps", Value::Array(steps).to_string())
+                .set(
+                    "usage",
+                    serde_json::to_string(&previous.add(&response.usage)).unwrap_or_default(),
+                )
+                .set("meta", meta.to_string())
+                .set("status", status_for(error, &response.pending_approvals).to_owned())
+                .set("updated_at", laravel::now().timestamp()),
+        )
+        .await?;
+    touch(&conversation_id).await?;
     Ok(Some(conversation_id))
 }
 
