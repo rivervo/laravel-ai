@@ -529,6 +529,13 @@ pub enum StreamProtocol {
         /// The message ID, or a new one.
         message_id: Option<String>,
     },
+    /// The Agent User Interaction protocol: `usingAgentUserInteractionProtocol()`.
+    AgentUserInteraction {
+        /// The thread, or the conversation, or a new ULID.
+        thread_id: Option<String>,
+        /// The run, or the invocation's ID.
+        run_id: Option<String>,
+    },
 }
 
 /// A prompt's answer as it's generated: `StreamableAgentResponse`. Iterate it as a `Stream` of
@@ -589,6 +596,21 @@ impl StreamableAgentResponse {
     /// The conversation, for a remembering agent.
     pub fn conversation_id(&self) -> Option<&str> {
         self.conversation_id.as_deref()
+    }
+
+    /// Sends the response with the Agent User Interaction protocol:
+    /// `usingAgentUserInteractionProtocol()`.
+    #[must_use]
+    pub fn using_agent_user_interaction_protocol(mut self, thread_id: Option<String>, run_id: Option<String>) -> Self {
+        self.protocol = StreamProtocol::AgentUserInteraction { thread_id, run_id };
+        self
+    }
+
+    /// Sends the response with `protocol`, such as a chat request's: `usingProtocol()`.
+    #[must_use]
+    pub fn using(mut self, protocol: StreamProtocol) -> Self {
+        self.protocol = protocol;
+        self
     }
 
     /// Sends the response with the Vercel AI SDK's data stream protocol:
@@ -661,6 +683,9 @@ impl StreamableAgentResponse {
                     .with_header("X-Accel-Buffering", "no")
             }
             StreamProtocol::VercelData { message_id } => crate::vercel::event_stream(self, message_id),
+            StreamProtocol::AgentUserInteraction { thread_id, run_id } => {
+                crate::agent_user_interaction::event_stream(self, thread_id, run_id)
+            }
         }
     }
 }
