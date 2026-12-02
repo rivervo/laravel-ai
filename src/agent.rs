@@ -459,14 +459,12 @@ impl<A: Agent> PendingPrompt<'_, A> {
 
     /// Prompts with this history, such as a chat UI's earlier messages: `withMessages()`.
     /// A conversational agent keeps its own history and refuses one.
-    #[must_use]
     pub fn with_messages(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
         self.messages = Some(messages.into_iter().collect());
         self
     }
 
     /// Replaces the agent's tools for this prompt, given the tools it declares: `withTools()`.
-    #[must_use]
     pub fn with_tools(mut self, tools: impl Fn(Tools) -> Tools + Send + Sync + 'static) -> Self {
         self.tools = Some(std::sync::Arc::new(tools));
         self
