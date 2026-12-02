@@ -551,3 +551,305 @@ pub(crate) async fn generate_embeddings(
         meta: Meta::new(provider.name(), model),
     })
 }
+
+fn with_headers(
+    mut request: laravel::http::client::PendingRequest,
+    headers: &[(String, String)],
+) -> laravel::http::client::PendingRequest {
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request
+}
+
+fn form_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(true) => "1".to_owned(),
+        Value::Bool(false) => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// `OpenAiGateway::generateImage()`: `images/generations`, or `images/edits` with attachments.
+pub(crate) async fn generate_image(
+    provider: &Provider,
+    prompt: &crate::media::ImagePrompt,
+    headers: Vec<(String, String)>,
+) -> laravel::Result<crate::media::ImageResponse> {
+    use crate::media::{GeneratedImage, ImageResponse, ImageUsage};
+
+    let model = prompt.model.as_str();
+    let mut options = prompt.provider_options.clone();
+    let has_attachments = !prompt.attachments.is_empty();
+    if !has_attachments && options.contains_key("mask") {
+        return Err(crate::error::AiError::InvalidArgument(
+            "An image mask can only be used when editing an attached image.".into(),
+        )
+        .into());
+    }
+    let gpt_image = model.starts_with("gpt-image") || model.starts_with("chatgpt-image");
+    // `defaultImageOptions()`.
+    let size = prompt.size.as_deref().map(|size| match size {
+        "1:1" => "1024x1024",
+        "2:3" => "1024x1536",
+        "3:2" => "1536x1024",
+        other => other,
+    });
+    let timeout = prompt.timeout.unwrap_or(120);
+
+    let response = if has_attachments {
+        let mask = options.remove("mask");
+        let mut images = Vec::new();
+        for attachment in &prompt.attachments {
+            images.push(attachment.content().await?);
+        }
+        let mask = match mask {
+            Some(mask) => {
+                let file = serde_json::from_value::<crate::files::File>(mask.clone())
+                    .ok()
+                    .or_else(|| crate::files::File::from_array(&mask))
+                    .ok_or_else(|| {
+                        crate::error::AiError::InvalidArgument("Unsupported image attachment type [mask]".into())
+                    })?;
+                Some(file.content().await?)
+            }
+            None => None,
+        };
+        let mut fields: Vec<(String, String)> = options
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), form_value(value)))
+            .collect();
+        let mut set = |key: &str, value: Option<String>| {
+            fields.retain(|(existing, _)| existing != key);
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                fields.push((key.to_owned(), value));
+            }
+        };
+        set("model", Some(model.to_owned()));
+        set("prompt", Some(prompt.prompt.clone()));
+        set("size", size.map(str::to_owned));
+        set("quality", prompt.quality.clone());
+        if gpt_image {
+            set(
+                "moderation",
+                Some(options.get("moderation").map_or_else(|| "low".to_owned(), form_value)),
+            );
+        } else {
+            set("response_format", Some("b64_json".to_owned()));
+        }
+        let field = if gpt_image { "image[]" } else { "image" };
+        send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+            let mut request = with_headers(request(provider, timeout), &headers).post("images/edits");
+            for image in &images {
+                request = request.attach(
+                    field,
+                    laravel::http::client::Attachment::from_data(image.clone(), "image.png"),
+                );
+            }
+            if let Some(mask) = &mask {
+                request = request.attach(
+                    "mask",
+                    laravel::http::client::Attachment::from_data(mask.clone(), "mask.png"),
+                );
+            }
+            request.form(fields.clone())
+        })
+        .await?
+    } else {
+        let mut body = options.clone();
+        body.insert("model".into(), json!(model));
+        body.insert("prompt".into(), json!(prompt.prompt));
+        if let Some(size) = size {
+            body.insert("size".into(), json!(size));
+        }
+        if let Some(quality) = &prompt.quality {
+            body.insert("quality".into(), json!(quality));
+        }
+        if gpt_image {
+            body.insert(
+                "moderation".into(),
+                options.get("moderation").cloned().unwrap_or_else(|| json!("low")),
+            );
+        } else {
+            body.insert("response_format".into(), json!("b64_json"));
+        }
+        send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+            with_headers(request(provider, timeout), &headers)
+                .post("images/generations")
+                .json(&body)
+        })
+        .await?
+    };
+
+    let data = json_body(&response)?;
+    let usage = &data["usage"];
+    Ok(ImageResponse {
+        images: data["data"]
+            .as_array()
+            .map(|images| {
+                images
+                    .iter()
+                    .map(|image| GeneratedImage::new(image["b64_json"].as_str().unwrap_or_default(), Some("image/png")))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        usage: ImageUsage {
+            text: TextUsage {
+                input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+                output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+                cache_read_input_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+                ..TextUsage::default()
+            },
+            image_input_tokens: usage["input_tokens_details"]["image_tokens"].as_u64(),
+            image_output_tokens: usage["output_tokens_details"]["image_tokens"].as_u64(),
+        },
+        meta: Meta::new(provider.name(), model),
+    })
+}
+
+/// `OpenAiGateway::generateAudio()`: `audio/speech`, as MP3.
+pub(crate) async fn generate_audio(
+    provider: &Provider,
+    prompt: &crate::media::AudioPrompt,
+    headers: Vec<(String, String)>,
+) -> laravel::Result<crate::media::AudioResponse> {
+    use base64::Engine;
+
+    let voice = match prompt.voice.as_str() {
+        "default-male" => json!("ash"),
+        "default-female" => json!("alloy"),
+        voice if voice.starts_with("voice_") => json!({ "id": voice }),
+        voice => json!(voice),
+    };
+    let mut body = Map::new();
+    body.insert("speed".into(), json!(1.0));
+    for (key, value) in &prompt.provider_options {
+        body.insert(key.clone(), value.clone());
+    }
+    body.insert("model".into(), json!(prompt.model));
+    body.insert("input".into(), json!(prompt.text));
+    body.insert("voice".into(), voice);
+    body.insert("response_format".into(), json!("mp3"));
+    if let Some(instructions) = prompt.instructions.as_deref().filter(|text| !text.is_empty()) {
+        body.insert("instructions".into(), json!(instructions));
+    }
+    let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+        with_headers(request(provider, prompt.timeout), &headers)
+            .post("audio/speech")
+            .json(&body)
+    })
+    .await?;
+    Ok(crate::media::AudioResponse::new(
+        base64::engine::general_purpose::STANDARD.encode(response.bytes()),
+        Usage::default(),
+        Meta::new(provider.name(), &prompt.model),
+        Some("audio/mpeg"),
+    ))
+}
+
+/// `OpenAiGateway::generateTranscription()`: `audio/transcriptions`.
+pub(crate) async fn generate_transcription(
+    provider: &Provider,
+    prompt: &crate::media::TranscriptionPrompt,
+    headers: Vec<(String, String)>,
+) -> laravel::Result<crate::media::TranscriptionResponse> {
+    use crate::error::AiError;
+    use crate::media::{TranscriptionResponse, TranscriptionSegment, TranscriptionUsage};
+
+    let mut model = prompt.model.clone();
+    let uses_languages = model.starts_with("gpt-transcribe");
+    if uses_languages && prompt.diarize {
+        return Err(AiError::Unsupported(format!("OpenAI model [{model}] does not support diarization.")).into());
+    }
+    let mut options = prompt.provider_options.clone();
+    let has_prompt = options
+        .get("prompt")
+        .is_some_and(|value| !value.is_null() && value.as_str() != Some("") && value != &json!([]));
+    if prompt.diarize && has_prompt {
+        return Err(AiError::Unsupported(
+            "OpenAI does not support the `prompt` option for diarized transcriptions.".into(),
+        )
+        .into());
+    }
+    if provider.driver() == "openai" && !prompt.diarize {
+        model = model.replace("-diarize", "");
+    }
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut languages = Vec::new();
+    if uses_languages {
+        let given = match &prompt.language {
+            Some(language) => Some(json!(language)),
+            None => options.get("languages").or_else(|| options.get("language")).cloned(),
+        };
+        languages = match given {
+            Some(Value::Array(values)) => values.iter().map(form_value).collect(),
+            Some(Value::Null) | None => Vec::new(),
+            Some(value) => vec![form_value(&value)],
+        };
+        options.remove("language");
+        options.remove("languages");
+    }
+    for (key, value) in &options {
+        if !value.is_null() {
+            fields.push((key.clone(), form_value(value)));
+        }
+    }
+    for language in languages {
+        fields.push(("languages[]".into(), language));
+    }
+    let mut set = |key: &str, value: Option<String>| {
+        fields.retain(|(existing, _)| existing != key);
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            fields.push((key.to_owned(), value));
+        }
+    };
+    set("model", Some(model.clone()));
+    set("language", if uses_languages { None } else { prompt.language.clone() });
+    set(
+        "response_format",
+        Some(if prompt.diarize { "diarized_json" } else { "json" }.to_owned()),
+    );
+
+    let content = prompt.audio.content().await?;
+    let mime = prompt.audio.mime_type(Some(&content));
+    let file_name = crate::media::audio_filename(&prompt.audio, mime.as_deref());
+    let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+        let mut attachment = laravel::http::client::Attachment::from_data(content.clone(), file_name.clone());
+        if let Some(mime) = &mime {
+            attachment = attachment.mime(mime.clone());
+        }
+        with_headers(request(provider, prompt.timeout.unwrap_or(30)), &headers)
+            .post("audio/transcriptions")
+            .attach("file", attachment)
+            .form(fields.clone())
+    })
+    .await?;
+    let data = json_body(&response)?;
+    Ok(TranscriptionResponse {
+        text: data["text"].as_str().unwrap_or_default().to_owned(),
+        segments: data["segments"]
+            .as_array()
+            .map(|segments| {
+                segments
+                    .iter()
+                    .map(|segment| TranscriptionSegment {
+                        text: segment["text"].as_str().unwrap_or_default().to_owned(),
+                        speaker: segment["speaker"].as_str().unwrap_or_default().to_owned(),
+                        start_seconds: segment["start"].as_f64().unwrap_or(0.0),
+                        end_seconds: segment["end"].as_f64().unwrap_or(0.0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        usage: TranscriptionUsage {
+            text: TextUsage::new(
+                data["usage"]["input_tokens"].as_u64().unwrap_or(0),
+                data["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            ),
+            audio_seconds: data["usage"]["seconds"].as_f64().or_else(|| data["duration"].as_f64()),
+        },
+        meta: Meta::new(provider.name(), &model),
+    })
+}

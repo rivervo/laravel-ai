@@ -55,6 +55,7 @@ pub(crate) struct State {
     pub queued: HashMap<TypeId, Vec<crate::broadcasting::QueuedAgentPrompt>>,
     pub embeddings_faked: bool,
     pub embeddings: Vec<EmbeddingsPrompt>,
+    pub media: crate::media::MediaFakes,
 }
 
 /// The fakes of one application. Cloning shares them.

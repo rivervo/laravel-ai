@@ -4,6 +4,9 @@ use laravel::event::Event;
 use serde_json::{Map, Value};
 
 use crate::embeddings::EmbeddingsResponse;
+use crate::media::{
+    AudioPrompt, AudioResponse, ImagePrompt, ImageResponse, TranscriptionPrompt, TranscriptionResponse,
+};
 use crate::responses::AgentResponse;
 
 /// What an agent was prompted with: `Laravel\Ai\Prompts\AgentPrompt`.
@@ -157,6 +160,146 @@ pub struct EmbeddingsGenerated {
     pub prompt: EmbeddingsPrompt,
     /// The embeddings.
     pub response: EmbeddingsResponse,
+}
+
+/// A provider is about to generate an image: `GeneratingImage`.
+#[derive(Debug, Clone, Event)]
+pub struct GeneratingImage {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: ImagePrompt,
+}
+
+/// A provider generated an image: `ImageGenerated`.
+#[derive(Debug, Clone, Event)]
+pub struct ImageGenerated {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: ImagePrompt,
+    /// The response.
+    pub response: ImageResponse,
+}
+
+/// A provider failed to generate an image: `ImageFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct ImageFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: ImagePrompt,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A provider is about to generate audio: `GeneratingAudio`.
+#[derive(Debug, Clone, Event)]
+pub struct GeneratingAudio {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: AudioPrompt,
+}
+
+/// A provider generated audio: `AudioGenerated`.
+#[derive(Debug, Clone, Event)]
+pub struct AudioGenerated {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: AudioPrompt,
+    /// The response.
+    pub response: AudioResponse,
+}
+
+/// A provider failed to generate audio: `AudioFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct AudioFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: AudioPrompt,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A provider is about to generate a transcription: `GeneratingTranscription`.
+#[derive(Debug, Clone, Event)]
+pub struct GeneratingTranscription {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: TranscriptionPrompt,
+}
+
+/// A provider generated a transcription: `TranscriptionGenerated`.
+#[derive(Debug, Clone, Event)]
+pub struct TranscriptionGenerated {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: TranscriptionPrompt,
+    /// The response.
+    pub response: TranscriptionResponse,
+}
+
+/// A provider failed to generate a transcription: `TranscriptionFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct TranscriptionFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: TranscriptionPrompt,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A provider failed with a failoverable error and the next one is tried: `ProviderFailedOver`.
+#[derive(Debug, Clone, Event)]
+pub struct ProviderFailedOver {
+    /// The provider that failed.
+    pub provider: String,
+    /// Its model.
+    pub model: String,
+    /// The error's message.
+    pub error: String,
 }
 
 /// Dispatches inside an application; outside one there are no listeners.

@@ -15,6 +15,7 @@ pub mod events;
 pub mod files;
 mod gateway;
 mod lab;
+pub mod media;
 pub mod messages;
 mod provider;
 mod responses;
@@ -30,6 +31,7 @@ pub use crate::conversations::{ConversationState, Participant, RemembersConversa
 pub use crate::embeddings::{Embeddings, EmbeddingsFake, EmbeddingsResponse};
 pub use crate::error::AiError;
 pub use crate::lab::{Lab, Provider, Providers};
+pub use crate::media::{Audio, Image, Transcription};
 pub use crate::provider::AiServiceProvider;
 pub use crate::responses::AgentResponse;
 pub use crate::stream::{StreamEvent, StreamEventKind, StreamableAgentResponse, StreamedAgentResponse};

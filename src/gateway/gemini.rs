@@ -546,3 +546,480 @@ pub(crate) async fn generate_embeddings(
         meta: Meta::new(provider.name(), &model),
     })
 }
+
+fn with_headers(
+    mut request: laravel::http::client::PendingRequest,
+    headers: &[(String, String)],
+) -> laravel::http::client::PendingRequest {
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request
+}
+
+/// `ParsesTextResponses::extractUsage()`.
+fn extract_usage(data: &Value) -> TextUsage {
+    let usage = &data["usage"];
+    let reasoning_tokens = usage["total_thought_tokens"].as_u64();
+    TextUsage {
+        input_tokens: usage["total_input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage["total_output_tokens"].as_u64().unwrap_or(0) + reasoning_tokens.unwrap_or(0),
+        cache_read_input_tokens: usage["total_cached_tokens"].as_u64(),
+        cache_write_input_tokens: None,
+        reasoning_tokens,
+    }
+}
+
+/// `ParsesTextResponses::extractText()`: the text of the `model_output` steps.
+fn extract_text(data: &Value) -> String {
+    data["steps"]
+        .as_array()
+        .map(|steps| {
+            steps
+                .iter()
+                .filter(|step| step["type"] == "model_output")
+                .map(text_of)
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+/// `outputBlocks()`: the content blocks of a type that carry data.
+fn output_blocks(data: &Value, kind: &str) -> Vec<Value> {
+    data["steps"]
+        .as_array()
+        .map(|steps| {
+            steps
+                .iter()
+                .filter_map(|step| step["content"].as_array())
+                .flatten()
+                .filter(|block| block["type"] == kind && block.get("data").is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `array_replace_recursive()`.
+fn replace_recursive(mut base: Value, replacements: Value) -> Value {
+    match (&mut base, replacements) {
+        (Value::Object(base_map), Value::Object(replacements)) => {
+            for (key, value) in replacements {
+                let merged = match base_map.remove(&key) {
+                    Some(existing) => replace_recursive(existing, value),
+                    None => value,
+                };
+                base_map.insert(key, merged);
+            }
+            base
+        }
+        (Value::Array(base_list), Value::Array(replacements)) => {
+            for (index, value) in replacements.into_iter().enumerate() {
+                if index < base_list.len() {
+                    let existing = std::mem::take(&mut base_list[index]);
+                    base_list[index] = replace_recursive(existing, value);
+                } else {
+                    base_list.push(value);
+                }
+            }
+            base
+        }
+        (_, replacement) => replacement,
+    }
+}
+
+/// `array_merge(['store' => false], $providerOptions, $body)`.
+fn interaction_body(options: &Map<String, Value>, body: Map<String, Value>) -> Map<String, Value> {
+    let mut merged = Map::new();
+    merged.insert("store".into(), json!(false));
+    for (key, value) in options {
+        merged.insert(key.clone(), value.clone());
+    }
+    for (key, value) in body {
+        merged.insert(key, value);
+    }
+    merged
+}
+
+/// `GeminiGateway::generateImage()`.
+pub(crate) async fn generate_image(
+    provider: &Provider,
+    prompt: &crate::media::ImagePrompt,
+    headers: Vec<(String, String)>,
+) -> laravel::Result<crate::media::ImageResponse> {
+    use crate::media::{GeneratedImage, ImageResponse, ImageUsage};
+
+    let mut content = vec![json!({ "type": "text", "text": prompt.prompt })];
+    for file in &prompt.attachments {
+        content.push(attachment(&file.inlined(true).await?));
+    }
+    // `defaultImageOptions()`.
+    let image_size = match prompt.quality.as_deref() {
+        Some("medium" | "2K") => "2K",
+        Some("high" | "4K") => "4K",
+        _ => "1K",
+    };
+    let mut format = Map::new();
+    format.insert("type".into(), json!("image"));
+    format.insert("image_size".into(), json!(image_size));
+    if let Some(size) = prompt.size.as_deref().filter(|size| !size.is_empty()) {
+        format.insert("aspect_ratio".into(), json!(size));
+    }
+    let response_format = replace_recursive(
+        prompt
+            .provider_options
+            .get("response_format")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        Value::Object(format),
+    );
+    let mut body = Map::new();
+    body.insert("model".into(), json!(prompt.model));
+    body.insert("input".into(), Value::Array(content));
+    body.insert("response_format".into(), response_format);
+    let body = interaction_body(&prompt.provider_options, body);
+    let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+        with_headers(request(provider, prompt.timeout.unwrap_or(120)), &headers)
+            .post("interactions")
+            .json(&body)
+    })
+    .await?;
+    let data = json_body(&response)?;
+    let text = extract_usage(&data);
+    let modality = |key: &str| {
+        data["usage"][key].as_array().and_then(|details| {
+            details
+                .iter()
+                .find(|detail| {
+                    detail["modality"]
+                        .as_str()
+                        .is_some_and(|modality| modality.eq_ignore_ascii_case("IMAGE"))
+                })
+                .and_then(|detail| detail["tokens"].as_u64())
+        })
+    };
+    Ok(ImageResponse {
+        images: output_blocks(&data, "image")
+            .iter()
+            .map(|block| {
+                GeneratedImage::new(
+                    block["data"].as_str().unwrap_or_default(),
+                    Some(block["mime_type"].as_str().unwrap_or("image/png")),
+                )
+            })
+            .collect(),
+        usage: ImageUsage {
+            text,
+            image_input_tokens: modality("input_tokens_by_modality"),
+            image_output_tokens: modality("output_tokens_by_modality"),
+        },
+        meta: Meta::new(provider.name(), &prompt.model),
+    })
+}
+
+/// `GeminiGateway::generateAudio()`: speech as PCM, wrapped as WAV.
+pub(crate) async fn generate_audio(
+    provider: &Provider,
+    prompt: &crate::media::AudioPrompt,
+    headers: Vec<(String, String)>,
+) -> laravel::Result<crate::media::AudioResponse> {
+    use base64::Engine;
+
+    let input = match prompt
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(instructions) => format!("{instructions}\n\n{}", prompt.text),
+        None => prompt.text.clone(),
+    };
+    let voice = match prompt.voice.as_str() {
+        "default-female" => "Kore",
+        "default-male" => "Puck",
+        voice => voice,
+    };
+    let generation_config = replace_recursive(
+        prompt
+            .provider_options
+            .get("generation_config")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        json!({ "speech_config": [{ "voice": voice }] }),
+    );
+    let mut body = Map::new();
+    body.insert("model".into(), json!(prompt.model));
+    body.insert("input".into(), json!(input));
+    body.insert("response_format".into(), json!({ "type": "audio" }));
+    body.insert("generation_config".into(), generation_config);
+    let body = interaction_body(&prompt.provider_options, body);
+    let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+        with_headers(request(provider, prompt.timeout), &headers)
+            .post("interactions")
+            .json(&body)
+    })
+    .await?;
+    let data = json_body(&response)?;
+    let audio = output_blocks(&data, "audio").into_iter().next().unwrap_or_default();
+    let encoded = audio["data"]
+        .as_str()
+        .filter(|data| !data.is_empty())
+        .ok_or_else(|| crate::error::AiError::Unsupported("No audio data received from Gemini API.".into()))?;
+    let pcm = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| crate::error::AiError::Unsupported("Gemini returned invalid audio data.".into()))?;
+    let sample_rate = audio["sample_rate"]
+        .as_u64()
+        .and_then(|rate| u32::try_from(rate).ok())
+        .unwrap_or(24_000);
+    let channels = audio["channels"]
+        .as_u64()
+        .and_then(|channels| u16::try_from(channels).ok())
+        .unwrap_or(1);
+    let usage = extract_usage(&data);
+    Ok(crate::media::AudioResponse::new(
+        base64::engine::general_purpose::STANDARD.encode(crate::media::pcm_to_wav(&pcm, sample_rate, channels)),
+        Usage::new(usage.input_tokens, usage.output_tokens),
+        Meta::new(provider.name(), &prompt.model),
+        Some("audio/wav"),
+    ))
+}
+
+/// `GeminiGateway::generateTranscription()`: with a transcription config for the transcribe
+/// models, and by asking a general model otherwise.
+pub(crate) async fn generate_transcription(
+    provider: &Provider,
+    prompt: &crate::media::TranscriptionPrompt,
+    headers: Vec<(String, String)>,
+) -> laravel::Result<crate::media::TranscriptionResponse> {
+    use base64::Engine;
+
+    use crate::media::{TranscriptionResponse, TranscriptionSegment, TranscriptionUsage};
+
+    let content = prompt.audio.content().await?;
+    let audio_block = json!({
+        "type": "audio",
+        "mime_type": prompt.audio.mime_type(Some(&content)).unwrap_or_else(|| "audio/mp3".to_owned()),
+        "data": base64::engine::general_purpose::STANDARD.encode(&content),
+    });
+    let timeout = prompt.timeout.unwrap_or(30);
+    let language = prompt.language.as_deref();
+    let options = &prompt.provider_options;
+    let post = |body: Map<String, Value>| {
+        let headers = headers.clone();
+        async move {
+            let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+                with_headers(request(provider, timeout), &headers)
+                    .post("interactions")
+                    .json(&body)
+            })
+            .await?;
+            json_body(&response)
+        }
+    };
+
+    let (text, segments, data) = if prompt.model.contains("transcribe") {
+        // `transcribeWithConfig()`.
+        let mut config = Map::new();
+        if let Some(language) = language {
+            config.insert("language_codes".into(), json!([language]));
+        }
+        if prompt.diarize {
+            config.insert(
+                "mode".into(),
+                json!({ "type": "verbatim", "diarization_mode": "speaker", "timestamp_granularities": ["word"] }),
+            );
+        }
+        let generation_config = replace_recursive(
+            options.get("generation_config").cloned().unwrap_or_else(|| json!({})),
+            if config.is_empty() {
+                json!({})
+            } else {
+                json!({ "transcription_config": config })
+            },
+        );
+        let mut body = Map::new();
+        body.insert("model".into(), json!(prompt.model));
+        body.insert("input".into(), json!([audio_block]));
+        if generation_config.as_object().is_some_and(|config| !config.is_empty()) {
+            body.insert("generation_config".into(), generation_config);
+        }
+        let data = post(interaction_body(options, body)).await?;
+        let text = extract_text(&data).trim().to_owned();
+        let segments = speaker_segments(&data);
+        (text, segments, data)
+    } else if prompt.diarize {
+        // `transcribeWithPrompt()`, with timestamps.
+        let instruction = match language {
+            Some(language) => format!(
+                "Transcribe this audio with timestamps in {language}. Return the full transcript and a list of segments. Use MM:SS or HH:MM:SS timestamps, with optional fractional seconds, for start_time and end_time."
+            ),
+            None => "Transcribe this audio with timestamps. Return the full transcript and a list of segments. Use MM:SS or HH:MM:SS timestamps, with optional fractional seconds, for start_time and end_time.".to_owned(),
+        };
+        let mut body = Map::new();
+        body.insert("model".into(), json!(prompt.model));
+        body.insert(
+            "input".into(),
+            json!([{ "type": "text", "text": instruction }, audio_block]),
+        );
+        body.insert(
+            "response_format".into(),
+            json!({
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "transcript": { "type": "string" },
+                        "segments": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": { "type": "string" },
+                                    "start_time": { "type": "string" },
+                                    "end_time": { "type": "string" },
+                                },
+                                "required": ["text", "start_time", "end_time"],
+                            },
+                        },
+                    },
+                    "required": ["transcript", "segments"],
+                },
+            }),
+        );
+        let data = post(interaction_body(options, body)).await?;
+        let output = extract_text(&data);
+        let parsed: Value = serde_json::from_str(if output.is_empty() { "{}" } else { &output }).unwrap_or(Value::Null);
+        let text = parsed["transcript"].as_str().unwrap_or_default().trim().to_owned();
+        let segments = parsed["segments"]
+            .as_array()
+            .map(|segments| {
+                segments
+                    .iter()
+                    .map(|segment| TranscriptionSegment {
+                        text: segment["text"].as_str().unwrap_or_default().to_owned(),
+                        speaker: String::new(),
+                        start_seconds: timestamp_to_seconds(segment["start_time"].as_str().unwrap_or("0:00")),
+                        end_seconds: timestamp_to_seconds(segment["end_time"].as_str().unwrap_or("0:00")),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (text, segments, data)
+    } else {
+        // `transcribeWithPrompt()`.
+        let instruction = match language {
+            Some(language) => format!("Transcribe this audio. Output only the transcription in {language}."),
+            None => "Transcribe this audio. Output only the transcription text.".to_owned(),
+        };
+        let mut body = Map::new();
+        body.insert("model".into(), json!(prompt.model));
+        body.insert(
+            "input".into(),
+            json!([{ "type": "text", "text": instruction }, audio_block]),
+        );
+        let data = post(interaction_body(options, body)).await?;
+        let text = extract_text(&data).trim().to_owned();
+        (text, Vec::new(), data)
+    };
+
+    Ok(TranscriptionResponse {
+        text,
+        segments,
+        usage: TranscriptionUsage::from(extract_usage(&data), None),
+        meta: Meta::new(provider.name(), &prompt.model),
+    })
+}
+
+/// `speakerSegments()`: the word annotations grouped into one segment per speaker turn.
+fn speaker_segments(data: &Value) -> Vec<crate::media::TranscriptionSegment> {
+    let mut segments: Vec<crate::media::TranscriptionSegment> = Vec::new();
+    let words = data["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step["content"].as_array())
+        .flatten()
+        .filter_map(|block| block["annotations"].as_array())
+        .flatten()
+        .filter(|annotation| annotation["type"] == "word_info");
+    for word in words {
+        let text = word["text"].as_str().unwrap_or_default();
+        let speaker = word["speaker"]
+            .as_str()
+            .map_or_else(|| value_text(&word["speaker"]), str::to_owned);
+        let end = offset_to_seconds(word["end_offset"].as_str().unwrap_or_default());
+        if let Some(last) = segments.last_mut()
+            && last.speaker == speaker
+        {
+            last.text = format!("{} {text}", last.text).trim().to_owned();
+            last.end_seconds = end;
+            continue;
+        }
+        segments.push(crate::media::TranscriptionSegment {
+            text: text.to_owned(),
+            speaker,
+            start_seconds: offset_to_seconds(word["start_offset"].as_str().unwrap_or_default()),
+            end_seconds: end,
+        });
+    }
+    segments
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `offsetToSeconds()`: a duration such as `1.500s`.
+fn offset_to_seconds(offset: &str) -> f64 {
+    timestamp_to_seconds(offset.trim_end_matches('s'))
+}
+
+/// `timestampToSeconds()`: seconds, `MM:SS` or `HH:MM:SS`, with optional fractions.
+fn timestamp_to_seconds(timestamp: &str) -> f64 {
+    let timestamp = timestamp.trim().replace(',', ".");
+    let is_number = |text: &str| {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+        !whole.is_empty()
+            && whole.bytes().all(|byte| byte.is_ascii_digit())
+            && !fraction.is_empty()
+            && fraction.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if is_number(&timestamp) {
+        return timestamp.parse().unwrap_or(0.0);
+    }
+    let parts: Vec<&str> = timestamp.split(':').collect();
+    let valid = (2..=3).contains(&parts.len())
+        && parts[..parts.len() - 1]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && is_number(parts[parts.len() - 1]);
+    if !valid {
+        return 0.0;
+    }
+    parts
+        .iter()
+        .rev()
+        .zip([1.0, 60.0, 3600.0])
+        .map(|(part, factor)| part.parse::<f64>().unwrap_or(0.0) * factor)
+        .sum()
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::timestamp_to_seconds;
+
+    #[test]
+    fn timestamps_are_read_like_php() {
+        assert!((timestamp_to_seconds("1.5") - 1.5).abs() < f64::EPSILON);
+        assert!((timestamp_to_seconds("01:30") - 90.0).abs() < f64::EPSILON);
+        assert!((timestamp_to_seconds("1:02:03,5") - 3723.5).abs() < f64::EPSILON);
+        assert!(timestamp_to_seconds("abc").abs() < f64::EPSILON);
+        assert!(timestamp_to_seconds("1:2:3:4").abs() < f64::EPSILON);
+    }
+}

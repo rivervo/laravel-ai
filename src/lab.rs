@@ -229,6 +229,39 @@ impl Provider {
         &self.config
     }
 
+    /// The default image model: `defaultImageModel()`.
+    pub fn default_image_model(&self) -> String {
+        self.model_option("models.image.default").unwrap_or_else(|| {
+            match self.driver() {
+                "gemini" => "gemini-3.1-flash-image",
+                _ => "gpt-image-2.5-flare",
+            }
+            .to_owned()
+        })
+    }
+
+    /// The default text-to-speech model: `defaultAudioModel()`.
+    pub fn default_audio_model(&self) -> String {
+        self.model_option("models.audio.default").unwrap_or_else(|| {
+            match self.driver() {
+                "gemini" => "gemini-3.8-flash-lite-tts",
+                _ => "gpt-4o-mini-tts",
+            }
+            .to_owned()
+        })
+    }
+
+    /// The default speech-to-text model: `defaultTranscriptionModel()`.
+    pub fn default_transcription_model(&self) -> String {
+        self.model_option("models.transcription.default").unwrap_or_else(|| {
+            match self.driver() {
+                "gemini" => "gemini-3.5-transcribe",
+                _ => "gpt-transcribe",
+            }
+            .to_owned()
+        })
+    }
+
     fn model_option(&self, path: &str) -> Option<String> {
         self.config
             .get(path)
