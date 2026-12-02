@@ -209,6 +209,30 @@ pub trait Agent: Send + Sync + 'static {
             decisions: None,
             attachments: Vec::new(),
             final_attempt: true,
+            messages: None,
+            tools: None,
+        }
+    }
+
+    /// Prompts the agent with a request's input: its approval decisions, or its user message
+    /// and attachments: `prompt($input)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for input with neither.
+    fn prompt_input(&self, input: &impl AgentInput) -> laravel::Result<PendingPrompt<'_, Self>>
+    where
+        Self: Sized,
+    {
+        if let Some(decisions) = input.decisions() {
+            return Ok(self.resume(decisions));
+        }
+        match input.message() {
+            Some(Message::User { content, attachments }) => Ok(self.prompt(content).attachments(attachments)),
+            _ => Err(crate::error::AiError::InvalidArgument(
+                "The agent input contains no user message or approval decisions.".into(),
+            )
+            .into()),
         }
     }
 
@@ -281,6 +305,22 @@ pub struct PendingPrompt<'a, A: Agent> {
     attachments: Vec<crate::files::File>,
     /// Whether no provider is left to fail over to: `AgentPrompt::$isFinalAttempt`.
     final_attempt: bool,
+    /// The ad-hoc history: `withMessages()`.
+    messages: Option<Vec<Message>>,
+    /// The runtime tool override: `withTools()`.
+    tools: Option<RuntimeTools>,
+}
+
+type RuntimeTools = std::sync::Arc<dyn Fn(Tools) -> Tools + Send + Sync>;
+
+/// What a request gives an agent: a user message or approval decisions, such as a chat UI's
+/// request: `Laravel\Ai\Contracts\AgentInput`.
+pub trait AgentInput {
+    /// The user's message, a [`Message::User`].
+    fn message(&self) -> Option<Message>;
+
+    /// The approval decisions, when the request resumes a paused run.
+    fn decisions(&self) -> Option<crate::approvals::Decisions>;
 }
 
 impl<A: Agent> PendingPrompt<'_, A> {
@@ -412,6 +452,34 @@ impl<A: Agent> PendingPrompt<'_, A> {
             decisions: self.decisions.clone(),
             attachments: self.attachments.clone(),
             final_attempt,
+            messages: self.messages.clone(),
+            tools: self.tools.clone(),
+        }
+    }
+
+    /// Prompts with this history, such as a chat UI's earlier messages: `withMessages()`.
+    /// A conversational agent keeps its own history and refuses one.
+    #[must_use]
+    pub fn with_messages(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
+        self.messages = Some(messages.into_iter().collect());
+        self
+    }
+
+    /// Replaces the agent's tools for this prompt, given the tools it declares: `withTools()`.
+    #[must_use]
+    pub fn with_tools(mut self, tools: impl Fn(Tools) -> Tools + Send + Sync + 'static) -> Self {
+        self.tools = Some(std::sync::Arc::new(tools));
+        self
+    }
+
+    fn ad_hoc_messages(&self) -> laravel::Result<Vec<Message>> {
+        match &self.messages {
+            Some(_) if self.agent.conversation().is_some() => Err(crate::error::AiError::Unsupported(
+                "Ad-hoc message history may not be combined with a conversational agent.".into(),
+            )
+            .into()),
+            Some(messages) => Ok(messages.clone()),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -585,6 +653,7 @@ fn default_model<A: Agent>(agent: &A, provider: &Provider) -> String {
 }
 
 async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentResponse> {
+    let ad_hoc = pending.ad_hoc_messages()?;
     let agent = pending.agent;
     let config = config::current();
     let name = pending
@@ -665,6 +734,10 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
+    let tools = match &pending.tools {
+        Some(runtime) => runtime(tools),
+        None => tools,
+    };
     let tools = crate::provider_tools::supported_by(&provider, tools);
     crate::provider_tools::definitions(&provider, &tools)?;
     let max_steps = agent.max_steps().map_or_else(
@@ -681,6 +754,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     );
 
     let mut messages = history;
+    messages.extend(ad_hoc);
     messages.extend(agent.messages());
 
     let mut steps: Vec<Step> = Vec::new();
@@ -1084,6 +1158,7 @@ async fn resolve_approvals(
 fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<crate::stream::StreamableAgentResponse> {
     use crate::stream::{StreamEvent, StreamEventKind, StreamableAgentResponse, StreamedAgentResponse, event_id};
 
+    let ad_hoc = pending.ad_hoc_messages()?;
     let agent = pending.agent;
     let config = config::current();
     let name = pending
@@ -1238,6 +1313,10 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
+    let tools = match &pending.tools {
+        Some(runtime) => runtime(tools),
+        None => tools,
+    };
     let tools = crate::provider_tools::supported_by(&provider, tools);
     crate::provider_tools::definitions(&provider, &tools)?;
     let max_steps = agent.max_steps().map_or_else(
@@ -1252,7 +1331,8 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         },
         |steps| steps.max(1),
     );
-    let agent_messages = agent.messages();
+    let mut agent_messages = ad_hoc;
+    agent_messages.extend(agent.messages());
     let base = StepRequest {
         provider: provider.clone(),
         model: model.clone(),

@@ -39,9 +39,9 @@ mod testing;
 pub mod tool_choice;
 pub mod tools;
 pub mod untrusted_url;
-mod vercel;
+pub mod vercel;
 
-pub use crate::agent::{Agent, AgentFake, AnonymousAgent, PendingPrompt, agent, agent_name};
+pub use crate::agent::{Agent, AgentFake, AgentInput, AnonymousAgent, PendingPrompt, agent, agent_name};
 pub use crate::classification::Classification;
 pub use crate::config::{AiConfig, ProviderConfig, RemoteFiles};
 pub use crate::conversations::{ConversationState, Participant, RemembersConversations};
