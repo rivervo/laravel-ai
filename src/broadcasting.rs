@@ -120,15 +120,16 @@ impl StoredChannel {
     }
 }
 
+/// How a registered agent runs a queued prompt.
+#[doc(hidden)]
+pub type QueuedRun =
+    fn(Value, QueuedAgentPrompt, Option<Vec<Channel>>) -> futures_util::future::BoxFuture<'static, laravel::Result<()>>;
+
 /// An agent type that may be queued, registered with [`queueable!`](crate::queueable).
 #[doc(hidden)]
 pub struct QueueableAgent {
     pub name: &'static str,
-    pub run: fn(
-        Value,
-        QueuedAgentPrompt,
-        Option<Vec<Channel>>,
-    ) -> futures_util::future::BoxFuture<'static, laravel::Result<()>>,
+    pub run: QueuedRun,
 }
 
 inventory::collect!(QueueableAgent);
