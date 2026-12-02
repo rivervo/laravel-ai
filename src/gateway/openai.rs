@@ -513,19 +513,29 @@ fn finish_reason(data: &Value, output: &[Value]) -> FinishReason {
 pub(crate) async fn generate_embeddings(
     provider: &Provider,
     model: &str,
-    inputs: &[String],
+    inputs: &[crate::embeddings::EmbeddingInput],
     dimensions: u32,
     timeout: u64,
     provider_options: &Map<String, Value>,
+    headers: &[(String, String)],
 ) -> laravel::Result<EmbeddingsResponse> {
     let mut body = provider_options.clone();
     body.insert("model".into(), json!(model));
-    body.insert("input".into(), json!(inputs));
+    let input: Vec<Value> = inputs
+        .iter()
+        .map(|input| match input {
+            crate::embeddings::EmbeddingInput::Text(text) => json!(text),
+            crate::embeddings::EmbeddingInput::File(file) => file.to_array(),
+        })
+        .collect();
+    body.insert("input".into(), Value::Array(input));
     body.insert("dimensions".into(), json!(dimensions));
     let body = Value::Object(body);
 
     let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
-        request(provider, timeout).post("embeddings").json(&body)
+        with_headers(request(provider, timeout), headers)
+            .post("embeddings")
+            .json(&body)
     })
     .await?;
     let data = json_body(&response)?;

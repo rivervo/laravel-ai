@@ -196,9 +196,6 @@ pub struct Provider {
 /// The drivers this release talks to for text generation.
 const TEXT_DRIVERS: [&str; 3] = ["openai", "anthropic", "gemini"];
 
-/// The drivers this release talks to for embeddings.
-const EMBEDDING_DRIVERS: [&str; 2] = ["openai", "gemini"];
-
 impl Provider {
     /// The provider of this name in `ai.providers`. An unconfigured name is a provider whose
     /// driver is the name, as `AiManager::getInstanceConfig` does.
@@ -275,17 +272,6 @@ impl Provider {
         }
         Err(AiError::Unsupported(format!(
             "Provider [{}] (driver [{}]) does not support text generation in this release of laravel-ai.",
-            self.name,
-            self.driver()
-        )))
-    }
-
-    pub(crate) fn ensure_embeddings(&self) -> Result<(), AiError> {
-        if EMBEDDING_DRIVERS.contains(&self.driver()) {
-            return Ok(());
-        }
-        Err(AiError::Unsupported(format!(
-            "Provider [{}] (driver [{}]) does not support embedding generation in this release of laravel-ai.",
             self.name,
             self.driver()
         )))

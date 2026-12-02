@@ -498,28 +498,52 @@ fn parse(data: &Value, request: &StepRequest) -> StepResponse {
 pub(crate) async fn generate_embeddings(
     provider: &Provider,
     model: &str,
-    inputs: &[String],
+    inputs: &[crate::embeddings::EmbeddingInput],
     dimensions: u32,
     timeout: u64,
     provider_options: &Map<String, Value>,
+    headers: &[(String, String)],
 ) -> laravel::Result<EmbeddingsResponse> {
     let model = model.strip_prefix("models/").unwrap_or(model).to_owned();
-    let requests: Vec<Value> = inputs
-        .iter()
-        .map(|input| {
-            let mut item = provider_options.clone();
-            item.remove("output_dimensionality");
-            item.insert("model".into(), json!(format!("models/{model}")));
-            item.insert("content".into(), json!({ "parts": [{ "text": input }] }));
-            item.insert("outputDimensionality".into(), json!(dimensions));
-            Value::Object(item)
-        })
-        .collect();
+    let mut requests: Vec<Value> = Vec::new();
+    for input in inputs {
+        // `mapEmbeddingInput()`: the embeddings endpoint still takes content parts.
+        let part = match input {
+            crate::embeddings::EmbeddingInput::Text(text) => json!({ "text": text }),
+            crate::embeddings::EmbeddingInput::File(file) => {
+                let block = attachment(&file.inlined(true).await?);
+                let mut data = Map::new();
+                if let Some(mime) = block.get("mime_type").filter(|mime| !mime.is_null()) {
+                    data.insert("mimeType".into(), mime.clone());
+                }
+                if let Some(uri) = block.get("uri") {
+                    data.insert("fileUri".into(), uri.clone());
+                    json!({ "fileData": data })
+                } else {
+                    if let Some(bytes) = block
+                        .get("data")
+                        .filter(|bytes| bytes.as_str().is_some_and(|bytes| !bytes.is_empty()))
+                    {
+                        data.insert("data".into(), bytes.clone());
+                    }
+                    json!({ "inlineData": data })
+                }
+            }
+        };
+        let mut item = provider_options.clone();
+        item.remove("output_dimensionality");
+        item.insert("model".into(), json!(format!("models/{model}")));
+        item.insert("content".into(), json!({ "parts": [part] }));
+        item.insert("outputDimensionality".into(), json!(dimensions));
+        requests.push(Value::Object(item));
+    }
     let body = json!({ "requests": requests });
     let path = format!("models/{model}:batchEmbedContents");
 
     let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
-        request(provider, timeout).post(&path).json(&body)
+        with_headers(request(provider, timeout), headers)
+            .post(&path)
+            .json(&body)
     })
     .await?;
     let data = json_body(&response)?;

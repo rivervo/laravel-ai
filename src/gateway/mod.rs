@@ -197,14 +197,19 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
 pub(crate) async fn generate_embeddings(
     provider: &Provider,
     model: &str,
-    inputs: &[String],
+    inputs: &[crate::embeddings::EmbeddingInput],
     dimensions: u32,
     timeout: u64,
     provider_options: &Map<String, Value>,
+    headers: &[(String, String)],
 ) -> laravel::Result<crate::embeddings::EmbeddingsResponse> {
     match provider.driver() {
-        "openai" => openai::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options).await,
-        "gemini" => gemini::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options).await,
+        "openai" => {
+            openai::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options, headers).await
+        }
+        "gemini" => {
+            gemini::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options, headers).await
+        }
         _ => Err(unsupported(provider, "embedding generation").into()),
     }
 }

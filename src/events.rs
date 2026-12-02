@@ -125,20 +125,38 @@ pub struct ToolInvoked {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmbeddingsPrompt {
     /// The inputs.
-    pub inputs: Vec<String>,
+    pub inputs: Vec<crate::embeddings::EmbeddingInput>,
     /// The dimensions.
     pub dimensions: u32,
     /// The provider's name.
     pub provider: String,
     /// The model.
     pub model: String,
+    /// The timeout in seconds.
+    pub timeout: u64,
+    /// The provider options.
+    pub provider_options: Map<String, Value>,
 }
 
 impl EmbeddingsPrompt {
-    /// Whether any input contains `text`: `contains`.
+    /// Whether a text input contains `text`: `contains`.
     #[must_use]
     pub fn contains(&self, text: &str) -> bool {
-        self.inputs.iter().any(|input| input.contains(text))
+        self.inputs
+            .iter()
+            .any(|input| input.text().is_some_and(|input| input.contains(text)))
+    }
+
+    /// The number of inputs: `count()`.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inputs.len()
+    }
+
+    /// Whether there are no inputs.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inputs.is_empty()
     }
 }
 
@@ -147,6 +165,10 @@ impl EmbeddingsPrompt {
 pub struct GeneratingEmbeddings {
     /// The invocation's ID.
     pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
     /// The prompt.
     pub prompt: EmbeddingsPrompt,
 }
@@ -156,10 +178,29 @@ pub struct GeneratingEmbeddings {
 pub struct EmbeddingsGenerated {
     /// The invocation's ID.
     pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
     /// The prompt.
     pub prompt: EmbeddingsPrompt,
     /// The embeddings.
     pub response: EmbeddingsResponse,
+}
+
+/// Generating embeddings failed: `EmbeddingsFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct EmbeddingsFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: EmbeddingsPrompt,
+    /// The error's message.
+    pub error: String,
 }
 
 /// A provider is about to generate an image: `GeneratingImage`.

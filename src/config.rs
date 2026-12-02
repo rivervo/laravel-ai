@@ -89,6 +89,7 @@ impl Default for Caching {
                 cache: false,
                 store: "database".into(),
                 individually: true,
+                seconds: None,
             },
         }
     }
@@ -103,6 +104,8 @@ pub struct EmbeddingsCaching {
     pub store: String,
     /// Whether each input is cached on its own.
     pub individually: bool,
+    /// How long embeddings stay cached, 30 days without it: `ai.caching.embeddings.seconds`.
+    pub seconds: Option<u64>,
 }
 
 /// The `ai.remote_files` settings.

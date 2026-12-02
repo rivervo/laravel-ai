@@ -10,7 +10,7 @@ pub mod classification;
 mod config;
 pub mod conversations;
 pub mod data;
-mod embeddings;
+pub mod embeddings;
 mod error;
 pub mod events;
 pub mod files;

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
-use crate::events::{AgentPrompt, EmbeddingsPrompt};
+use crate::events::AgentPrompt;
 
 /// A fake agent's answer to a prompt.
 pub(crate) type AgentResponder = Arc<dyn Fn(&AgentPrompt) -> FakeResponse + Send + Sync>;
@@ -53,8 +53,7 @@ pub(crate) struct State {
     pub agents: HashMap<TypeId, Responses>,
     pub prompts: HashMap<TypeId, Vec<AgentPrompt>>,
     pub queued: HashMap<TypeId, Vec<crate::broadcasting::QueuedAgentPrompt>>,
-    pub embeddings_faked: bool,
-    pub embeddings: Vec<EmbeddingsPrompt>,
+    pub embeddings: crate::embeddings::EmbeddingsFakes,
     pub media: crate::media::MediaFakes,
     pub files: crate::stored_files::FileFakes,
     pub stores: crate::stores::StoreFakes,
