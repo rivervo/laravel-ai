@@ -595,9 +595,10 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
+    crate::provider_tools::definitions(&provider, &tools)?;
     let max_steps = agent.max_steps().map_or_else(
         || {
-            let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
+            let count = u32::try_from(crate::provider_tools::budget(&tools)).unwrap_or(u32::MAX);
             if count > 0 {
                 ((f64::from(count) * 1.5).round() as u32).min(DEFAULT_MAX_STEPS)
             } else {
@@ -1041,9 +1042,10 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
+    crate::provider_tools::definitions(&provider, &tools)?;
     let max_steps = agent.max_steps().map_or_else(
         || {
-            let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
+            let count = u32::try_from(crate::provider_tools::budget(&tools)).unwrap_or(u32::MAX);
             if count > 0 {
                 ((f64::from(count) * 1.5).round() as u32).min(DEFAULT_MAX_STEPS)
             } else {

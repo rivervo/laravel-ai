@@ -132,7 +132,7 @@ fn body(request: &StepRequest) -> Value {
         .into_iter()
         .map(|tool| {
             let schema = tool.schema.unwrap_or_else(|| json!({}));
-            json!({
+            let mut definition = json!({
                 "type": "function",
                 "name": tool.name,
                 "description": tool.description,
@@ -143,8 +143,13 @@ fn body(request: &StepRequest) -> Value {
                     "required": schema.get("required").cloned().unwrap_or_else(|| json!([])),
                     "additionalProperties": false,
                 },
-            })
+            });
+            if tool.defer {
+                definition["defer_loading"] = json!(true);
+            }
+            definition
         })
+        .chain(crate::provider_tools::definitions(&request.provider, &request.tools).unwrap_or_default())
         .collect();
     if !tools.is_empty() {
         body.insert("tool_choice".into(), json!("auto"));

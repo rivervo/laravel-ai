@@ -433,20 +433,24 @@ pub(crate) struct ToolDefinition {
     pub description: String,
     pub schema: Option<Value>,
     pub strict: bool,
+    pub defer: bool,
 }
 
 pub(crate) fn tool_definitions(tools: &Tools) -> Vec<ToolDefinition> {
+    let definition = |tool: &std::sync::Arc<dyn crate::tools::DynTool>, defer: bool| {
+        let strict = tool.strict();
+        ToolDefinition {
+            name: tool.name(),
+            description: tool.description(),
+            schema: StepRequest::tool_schema(tool.schema(&JsonSchema), strict),
+            strict,
+            defer,
+        }
+    };
     tools
         .tools
         .iter()
-        .map(|tool| {
-            let strict = tool.strict();
-            ToolDefinition {
-                name: tool.name(),
-                description: tool.description(),
-                schema: StepRequest::tool_schema(tool.schema(&JsonSchema), strict),
-                strict,
-            }
-        })
+        .map(|tool| definition(tool, false))
+        .chain(tools.deferred().map(|tool| definition(tool, true)))
         .collect()
 }

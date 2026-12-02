@@ -121,6 +121,7 @@ impl<T: Tool> DynTool for T {
 #[derive(Clone, Default)]
 pub struct Tools {
     pub(crate) tools: Vec<Arc<dyn DynTool>>,
+    pub(crate) provider_tools: Vec<crate::provider_tools::ProviderTool>,
 }
 
 impl Tools {
@@ -152,6 +153,21 @@ impl Tools {
 
     pub(crate) fn extend(&mut self, other: &Self) {
         self.tools.extend(other.tools.iter().cloned());
+        self.provider_tools.extend(other.provider_tools.iter().cloned());
+    }
+
+    /// Adds a tool the provider runs, such as [`WebSearch`](crate::provider_tools::WebSearch).
+    pub fn provider(&mut self, tool: impl Into<crate::provider_tools::ProviderTool>) -> &mut Self {
+        self.provider_tools.push(tool.into());
+        self
+    }
+
+    /// The tools a [`ToolSearch`](crate::provider_tools::ToolSearch) defers.
+    pub(crate) fn deferred(&self) -> impl Iterator<Item = &Arc<dyn DynTool>> {
+        self.provider_tools.iter().flat_map(|tool| match tool {
+            crate::provider_tools::ProviderTool::ToolSearch(search) => search.tools.tools.iter().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
     }
 
     /// `LoadSkill::mergeInto()`: merges skills into a `LoadSkill` the tools have, and reports
@@ -167,7 +183,11 @@ impl Tools {
     }
 
     pub(crate) fn find(&self, name: &str) -> Option<Arc<dyn DynTool>> {
-        self.tools.iter().find(|tool| tool.name() == name).cloned()
+        self.tools
+            .iter()
+            .chain(self.deferred())
+            .find(|tool| tool.name() == name)
+            .cloned()
     }
 }
 

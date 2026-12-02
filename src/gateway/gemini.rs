@@ -148,6 +148,7 @@ fn body(request: &StepRequest) -> Value {
             }
             definition
         })
+        .chain(crate::provider_tools::definitions(&request.provider, &request.tools).unwrap_or_default())
         .collect();
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));

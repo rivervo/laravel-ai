@@ -203,8 +203,12 @@ fn body(request: &StepRequest) -> Value {
                 definition["strict"] = json!(true);
                 definition["input_schema"]["additionalProperties"] = json!(false);
             }
+            if tool.defer {
+                definition["defer_loading"] = json!(true);
+            }
             definition
         })
+        .chain(crate::provider_tools::definitions(&request.provider, &request.tools).unwrap_or_default())
         .collect();
     let has_tools = !tools.is_empty();
 

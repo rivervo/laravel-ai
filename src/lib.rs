@@ -21,6 +21,7 @@ pub mod media;
 pub mod messages;
 pub mod middleware;
 mod provider;
+pub mod provider_tools;
 pub mod queued;
 pub mod reranking;
 mod responses;
