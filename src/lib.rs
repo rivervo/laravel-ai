@@ -6,6 +6,7 @@
 mod agent;
 pub mod approvals;
 pub mod broadcasting;
+pub mod builtin_tools;
 pub mod classification;
 mod config;
 pub mod conversations;

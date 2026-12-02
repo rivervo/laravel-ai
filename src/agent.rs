@@ -117,6 +117,17 @@ pub trait Agent: Send + Sync + 'static {
         60
     }
 
+    /// The name another agent calls this one by as a tool: `CanActAsTool::name()`. The type's
+    /// name by default.
+    fn tool_name(&self) -> Option<String> {
+        None
+    }
+
+    /// What this agent does, as a tool of another agent: `CanActAsTool::description()`.
+    fn tool_description(&self) -> Option<String> {
+        None
+    }
+
     /// Skills the agent may load: `HasSkills::skills()`. They become a `LoadSkill` tool.
     fn skills(&self) -> Vec<crate::skills::SkillSource> {
         Vec::new()
