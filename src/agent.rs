@@ -195,7 +195,6 @@ pub struct PendingPrompt<'a, A: Agent> {
 
 impl<A: Agent> PendingPrompt<'_, A> {
     /// The providers to fail over between, with optional models: `prompt(provider: [...])`.
-    #[must_use]
     pub fn providers<P: Into<String>>(mut self, providers: impl IntoIterator<Item = (P, Option<String>)>) -> Self {
         self.providers = Some(
             providers
