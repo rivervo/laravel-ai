@@ -3,6 +3,8 @@
 pub(crate) mod anthropic;
 pub(crate) mod chat;
 pub(crate) mod cohere;
+pub(crate) mod completions;
+pub(crate) mod deepseek;
 pub(crate) mod elevenlabs;
 pub(crate) mod embedding_providers;
 pub(crate) mod gemini;
@@ -45,6 +47,10 @@ pub(crate) struct StepRequest {
 
 /// Inlines the attachments' content as the provider's gateway reads it.
 pub(crate) async fn inline_attachments(messages: &mut [Message], driver: &str) -> laravel::Result<()> {
+    // These gateways read each file's content as they map it, as PHP's do.
+    if driver == "deepseek" {
+        return Ok(());
+    }
     {
         for message in messages.iter_mut() {
             if let Message::User { attachments, .. } = message {
@@ -113,6 +119,7 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
         "cohere" => return cohere::stream_step(request, invocation_id),
         "anthropic" => return anthropic::stream_step(request, invocation_id),
         "gemini" => return gemini::stream_step(request, invocation_id),
+        "deepseek" => return deepseek::stream_step(request, invocation_id),
         driver => {
             if let Some(flavor) = chat::flavor(driver) {
                 return chat::stream_step(request, invocation_id, flavor);
@@ -208,6 +215,7 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
         "cohere" => cohere::generate_text_step(request).await,
         "anthropic" => anthropic::generate_text_step(request).await,
         "gemini" => gemini::generate_text_step(request).await,
+        "deepseek" => deepseek::generate_text_step(request).await,
         driver if chat::flavor(driver).is_some() => {
             chat::generate_text_step(request, chat::flavor(driver).unwrap_or(&chat::OPENAI_COMPATIBLE)).await
         }

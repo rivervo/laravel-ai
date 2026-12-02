@@ -205,7 +205,7 @@ pub(crate) fn body(request: &StepRequest, flavor: &Flavor) -> laravel::Result<Ma
         })
         .collect();
     if !tools.is_empty() {
-        body.insert("tool_choice".into(), json!("auto"));
+        body.insert("tool_choice".into(), super::completions::tool_choice(&request.options));
         body.insert("tools".into(), Value::Array(tools));
     }
     body.insert("messages".into(), Value::Array(messages(request, flavor)?));
