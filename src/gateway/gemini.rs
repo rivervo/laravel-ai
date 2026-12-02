@@ -179,6 +179,216 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
     Ok(parse(&data, request))
 }
 
+/// `appendStepText()`.
+fn append_step_text(step: &mut Map<String, Value>, kind: &str, text: &str, key: &str) {
+    step.entry("type").or_insert_with(|| json!(kind));
+    let blocks = step.entry(key).or_insert_with(|| json!([{ "type": "text", "text": "" }]));
+    if !blocks.is_array() || blocks.as_array().is_some_and(Vec::is_empty) {
+        *blocks = json!([{ "type": "text", "text": "" }]);
+    }
+    let first = &mut blocks[0];
+    let current = first["text"].as_str().unwrap_or_default().to_owned();
+    first["text"] = json!(format!("{current}{text}"));
+    if first.get("type").is_none() {
+        first["type"] = json!("text");
+    }
+}
+
+/// `isProviderToolStep()`.
+fn is_provider_tool_step(step: &Map<String, Value>) -> bool {
+    let kind = step.get("type").and_then(Value::as_str).unwrap_or_default();
+    kind != "function_call" && kind != "function_result" && (kind.ends_with("_call") || kind.ends_with("_result"))
+}
+
+/// Streams one step: `HandlesTextStreaming::processTextStream()` over the Interactions API's
+/// server-sent events.
+pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super::StepStream {
+    use futures_util::StreamExt;
+
+    use crate::stream::{StreamEvent, StreamEventKind, event_id};
+
+    async_stream::try_stream! {
+        let mut body = body(&request);
+        body["stream"] = json!(true);
+        let response = super::send_stream(request.provider.name(), &DEFAULT_ERROR_HANDLING, || {
+            self::request(&request.provider, request.timeout).post("interactions?alt=sse").json(&body)
+        })
+        .await?;
+        let provider = request.provider.name().to_owned();
+        let event = |kind| StreamEvent::new(kind).with_invocation_id(invocation_id.clone());
+
+        let message_id = event_id();
+        let mut reasoning_id = String::new();
+        let mut stream_started = false;
+        let mut text_started = false;
+        let mut in_reasoning = false;
+        let mut text = String::new();
+        let mut steps: std::collections::BTreeMap<u64, Map<String, Value>> = std::collections::BTreeMap::new();
+        let mut partial: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        let mut last = Value::Null;
+
+        let mut events = response.events();
+        while let Some(sse) = events.next().await {
+            let sse = sse?;
+            let Ok(data) = serde_json::from_str::<Value>(sse.data()) else { continue };
+            let kind = data["event_type"].as_str().unwrap_or_default().to_owned();
+
+            if kind == "error" || data.get("error").is_some() {
+                yield super::StepItem::Event(event(StreamEventKind::Error {
+                    code: data["error"]["code"].as_str().map(str::to_owned)
+                        .or_else(|| data["error"]["code"].as_i64().map(|code| code.to_string()))
+                        .unwrap_or_else(|| "unknown_error".to_owned()),
+                    message: data["error"]["message"].as_str().unwrap_or("Unknown error").to_owned(),
+                    recoverable: false,
+                    metadata: None,
+                    usage: None,
+                }));
+                yield super::StepItem::Done(None);
+                return;
+            }
+            if !stream_started {
+                stream_started = true;
+                let model = data["interaction"]["model"].as_str().or_else(|| data["model"].as_str()).unwrap_or(&request.model).to_owned();
+                yield super::StepItem::Event(event(StreamEventKind::StreamStart { provider: provider.clone(), model, metadata: None }));
+            }
+            if kind == "interaction.completed" {
+                last = if data["interaction"].is_object() { data["interaction"].clone() } else { data.clone() };
+                continue;
+            }
+            let index = data["index"].as_u64().unwrap_or(0);
+            if let Some(step) = data["step"].as_object() {
+                let entry = steps.entry(index).or_default();
+                for (key, value) in step {
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+            if kind == "step.start" {
+                let step = steps.entry(index).or_default();
+                if step.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let id = step.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let name = step.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    if !id.is_empty() && !name.is_empty() {
+                        yield super::StepItem::Event(event(StreamEventKind::ToolInputStart { tool_id: id, tool_name: name }));
+                    }
+                }
+            }
+            if let Some(delta) = data["delta"].as_object() {
+                let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or_default().to_owned();
+                {
+                    let step = steps.entry(index).or_default();
+                    for (key, value) in delta {
+                        if !matches!(key.as_str(), "type" | "text" | "content") {
+                            step.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+                if delta_type == "thought" || delta_type == "thought_summary" {
+                    let reasoning = delta.get("content").and_then(|content| content["text"].as_str())
+                        .or_else(|| delta.get("text").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_owned();
+                    append_step_text(steps.entry(index).or_default(), "thought", &reasoning, "summary");
+                    if !reasoning.is_empty() {
+                        if !in_reasoning {
+                            in_reasoning = true;
+                            reasoning_id = event_id();
+                            yield super::StepItem::Event(event(StreamEventKind::ReasoningStart { reasoning_id: reasoning_id.clone() }));
+                        }
+                        yield super::StepItem::Event(event(StreamEventKind::ReasoningDelta {
+                            reasoning_id: reasoning_id.clone(),
+                            delta: reasoning,
+                            summary: None,
+                        }));
+                    }
+                } else if delta_type == "text" {
+                    let delta_text = delta.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    append_step_text(steps.entry(index).or_default(), "model_output", &delta_text, "content");
+                    if in_reasoning {
+                        in_reasoning = false;
+                        yield super::StepItem::Event(event(StreamEventKind::ReasoningEnd {
+                            reasoning_id: std::mem::take(&mut reasoning_id),
+                            summary: None,
+                        }));
+                    }
+                    if !delta_text.is_empty() {
+                        if !text_started {
+                            text_started = true;
+                            yield super::StepItem::Event(event(StreamEventKind::TextStart { message_id: message_id.clone() }));
+                        }
+                        text.push_str(&delta_text);
+                        yield super::StepItem::Event(event(StreamEventKind::TextDelta { message_id: message_id.clone(), delta: delta_text }));
+                    }
+                } else if delta_type == "arguments_delta" {
+                    let fragment = delta.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let arguments = partial.entry(index).or_default();
+                    arguments.push_str(&fragment);
+                    let decoded = serde_json::from_str::<Value>(arguments).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                    let step = steps.entry(index).or_default();
+                    step.entry("type").or_insert_with(|| json!("function_call"));
+                    step.insert("arguments".into(), decoded);
+                    let id = step.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let has_name = step.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty());
+                    if !fragment.is_empty() && !id.is_empty() && has_name {
+                        yield super::StepItem::Event(event(StreamEventKind::ToolInputDelta { tool_id: id, delta: fragment }));
+                    }
+                }
+            }
+            if kind == "step.stop"
+                && let Some(step) = steps.get(&index)
+                && is_provider_tool_step(step)
+            {
+                let step_type = step.get("type").and_then(Value::as_str).unwrap_or_default().to_owned();
+                yield super::StepItem::Event(event(StreamEventKind::ProviderTool {
+                    item_id: step.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    tool_type: step_type.trim_end_matches("_call").trim_end_matches("_result").to_owned(),
+                    data: Value::Object(step.clone()),
+                    status: if step_type.ends_with("_result") { "result_received".to_owned() } else { "completed".to_owned() },
+                    provider: provider.clone(),
+                }));
+            }
+        }
+
+        if in_reasoning {
+            yield super::StepItem::Event(event(StreamEventKind::ReasoningEnd { reasoning_id: reasoning_id.clone(), summary: None }));
+        }
+        if text_started {
+            yield super::StepItem::Event(event(StreamEventKind::TextEnd { message_id: message_id.clone() }));
+        }
+
+        let mut data = if last.is_object() { last.clone() } else { json!({}) };
+        let finished_by_length = data["status"] == "incomplete";
+        // `wasCutOff()`: function calls whose arguments the length limit cut off are dropped.
+        let cut_off: Vec<u64> = partial
+            .iter()
+            .filter(|(_, arguments)| finished_by_length && !(arguments.is_empty() || serde_json::from_str::<Value>(arguments).is_ok()))
+            .map(|(index, _)| *index)
+            .collect();
+        data["steps"] = Value::Array(
+            steps
+                .into_iter()
+                .filter(|(index, _)| !cut_off.contains(index))
+                .map(|(_, step)| Value::Object(step))
+                .collect(),
+        );
+        let mut parsed = parse(&data, &request);
+        if !text.is_empty() {
+            parsed.text = text;
+        }
+        if last.is_null() {
+            parsed.usage = TextUsage::default();
+        }
+        for tool_call in &parsed.tool_calls {
+            yield super::StepItem::Event(event(StreamEventKind::ToolCall { tool_call: tool_call.clone() }));
+        }
+        for citation in &parsed.meta.citations {
+            yield super::StepItem::Event(event(StreamEventKind::Citation { message_id: message_id.clone(), citation: citation.clone() }));
+        }
+        parsed.meta = crate::data::Meta { citations: parsed.meta.citations.clone(), ..crate::data::Meta::new(&provider, &request.model) };
+        yield super::StepItem::Done(Some(parsed));
+    }
+    .boxed()
+}
+
 fn text_of(step: &Value) -> String {
     let blocks = step
         .get("summary")

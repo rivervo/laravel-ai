@@ -73,8 +73,11 @@ pub(crate) type StepStream = futures_util::stream::BoxStream<'static, laravel::R
 pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) -> StepStream {
     use futures_util::StreamExt;
 
-    if request.provider.driver() == "openai" {
-        return openai::stream_step(request, invocation_id);
+    match request.provider.driver() {
+        "openai" => return openai::stream_step(request, invocation_id),
+        "anthropic" => return anthropic::stream_step(request, invocation_id),
+        "gemini" => return gemini::stream_step(request, invocation_id),
+        _ => {}
     }
     async_stream::try_stream! {
         let response = generate_text_step(&request).await?;

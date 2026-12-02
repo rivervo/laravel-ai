@@ -13,7 +13,7 @@ use serde_json::json;
 fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs([("OPENAI_API_KEY", "sk-openai")])
+        .with_envs([("OPENAI_API_KEY", "sk-openai"), ("ANTHROPIC_API_KEY", "sk-anthropic"), ("GEMINI_API_KEY", "gemini-key")])
         .with_providers(|providers| {
             providers.add(AiServiceProvider);
         })
@@ -219,4 +219,89 @@ async fn the_vercel_protocol_maps_the_events(app: Application) {
     for part in ["\"type\":\"start\"", "\"type\":\"start-step\"", "\"type\":\"text-delta\"", "\"type\":\"finish-step\"", "\"finishReason\":\"stop\"", "data: [DONE]"] {
         assert!(body.contains(part), "{part} in {body}");
     }
+}
+
+#[laravel::test(app = create)]
+async fn anthropic_streams_text_thinking_and_tool_calls(_app: Application) -> laravel::Result<()> {
+    let tool_step = sse(&[
+        json!({ "type": "message_start", "message": { "model": "claude-test", "usage": { "input_tokens": 7, "output_tokens": 1 } } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "Need weather." } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "sig" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "toolu_1", "name": "Weather", "input": {} } }),
+        json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"city\":\"Baku\"}" } }),
+        json!({ "type": "content_block_stop", "index": 1 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 9 } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let text_step = sse(&[
+        json!({ "type": "message_start", "message": { "model": "claude-test", "usage": { "input_tokens": 3, "output_tokens": 1 } } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Sunny." } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 2 } }),
+    ]);
+    let http = client::fake().with(
+        "api.anthropic.com/v1/messages",
+        client::sequence().push(client::response().body(tool_step)).push(client::response().body(text_step)),
+    );
+
+    let response = Assistant.prompt("Weather?").provider("anthropic").stream()?.collect().await?;
+    let types: Vec<String> = response.events.iter().map(|event| event.event_type()).collect();
+    assert_eq!(
+        types,
+        [
+            "stream_start", "reasoning_start", "reasoning_delta", "reasoning_end", "tool_input_start", "tool_input_delta",
+            "tool_call", "tool_result", "stream_start", "text_start", "text_delta", "text_end", "stream_end",
+        ]
+    );
+    assert_eq!(response.text, "Sunny.");
+    assert_eq!(response.reasoning, "Need weather.");
+    assert_eq!(response.usage.input_tokens, 10);
+    assert_eq!(response.usage.output_tokens, 11);
+    // The thinking block and its signature are replayed to the next step.
+    http.assert_sent(|request| {
+        let data = request.data();
+        data["stream"] == json!(true)
+            && data["messages"][1]["content"][0] == json!({ "type": "thinking", "thinking": "Need weather.", "signature": "sig" })
+    });
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn gemini_streams_through_the_interactions_api(_app: Application) -> laravel::Result<()> {
+    let tool_step = sse(&[
+        json!({ "event_type": "interaction.start", "interaction": { "model": "gemini-test" } }),
+        json!({ "event_type": "step.start", "index": 0, "step": { "type": "function_call", "id": "call_1", "name": "Weather" } }),
+        json!({ "event_type": "step.delta", "index": 0, "delta": { "type": "arguments_delta", "arguments": "{\"city\":\"Baku\"}" } }),
+        json!({ "event_type": "step.stop", "index": 0 }),
+        json!({ "event_type": "interaction.completed", "interaction": { "status": "completed", "usage": { "total_input_tokens": 4, "total_output_tokens": 2 } } }),
+    ]);
+    let text_step = sse(&[
+        json!({ "event_type": "interaction.start", "interaction": { "model": "gemini-test" } }),
+        json!({ "event_type": "step.delta", "index": 0, "delta": { "type": "thought_summary", "content": { "text": "Thinking" } } }),
+        json!({ "event_type": "step.delta", "index": 1, "delta": { "type": "text", "text": "Sunny" } }),
+        json!({ "event_type": "step.delta", "index": 1, "delta": { "type": "text", "text": " today." } }),
+        json!({ "event_type": "interaction.completed", "interaction": { "status": "completed", "usage": { "total_input_tokens": 3, "total_output_tokens": 2 } } }),
+    ]);
+    let http = client::fake().with(
+        "generativelanguage.googleapis.com/v1beta/interactions*",
+        client::sequence().push(client::response().body(tool_step)).push(client::response().body(text_step)),
+    );
+
+    let response = Assistant.prompt("Weather?").provider("gemini").stream()?.collect().await?;
+    let types: Vec<String> = response.events.iter().map(|event| event.event_type()).collect();
+    assert_eq!(
+        types,
+        [
+            "stream_start", "tool_input_start", "tool_input_delta", "tool_call", "tool_result", "stream_start",
+            "reasoning_start", "reasoning_delta", "reasoning_end", "text_start", "text_delta", "text_delta", "text_end",
+            "stream_end",
+        ]
+    );
+    assert_eq!(response.text, "Sunny today.");
+    assert_eq!(response.reasoning, "Thinking");
+    http.assert_sent(|request| request.url().contains("interactions?alt=sse") && request.data()["stream"] == json!(true));
+    Ok(())
 }
