@@ -91,6 +91,7 @@ async fn user() -> laravel::Result<User> {
 
 #[laravel::test(app = create)]
 async fn a_call_needing_approval_pauses_the_run_and_resumes_when_approved(_app: Application) -> laravel::Result<()> {
+    let events = laravel::event::fake();
     let _titles = ConversationTitleAgent::fake(["Refund"]);
     let http = client::fake().with(
         "api.openai.com/v1/responses",
@@ -137,6 +138,13 @@ async fn a_call_needing_approval_pauses_the_run_and_resumes_when_approved(_app: 
         rows,
         [("completed".to_owned(), "Your refund is on its way.".to_owned())]
     );
+    events.assert_dispatched_where::<laravel_ai::events::ToolApprovalRequested>(|event| {
+        event.pending_approvals[0].tool == "Refund"
+            && event.conversation_id.as_deref() == Some(conversation_id.as_str())
+    });
+    events.assert_dispatched_where::<laravel_ai::events::ToolApprovalResolved>(|event| {
+        event.tool_results[0].result == json!("Refunded 20") && event.conversation_user.is_some()
+    });
     Ok(())
 }
 
@@ -186,6 +194,7 @@ async fn decisions_must_match_the_pending_calls(_app: Application) -> laravel::R
 
 #[laravel::test(app = create)]
 async fn streams_pause_with_an_approval_request_and_resume(_app: Application) -> laravel::Result<()> {
+    let events = laravel::event::fake();
     let _titles = ConversationTitleAgent::fake(["Refund"]);
     let _http = client::fake().with(
         "api.openai.com/v1/responses",
@@ -229,6 +238,8 @@ async fn streams_pause_with_an_approval_request_and_resume(_app: Application) ->
         .value("status")
         .await?;
     assert_eq!(status.as_deref(), Some("completed"));
+    events.assert_dispatched_times::<laravel_ai::events::ToolApprovalRequested>(1);
+    events.assert_dispatched_where::<laravel_ai::events::ToolApprovalResolved>(|event| event.tool_results.len() == 1);
     Ok(())
 }
 

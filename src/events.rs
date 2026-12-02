@@ -136,6 +136,36 @@ pub struct AgentFailed {
     pub error: String,
 }
 
+/// The run paused for the user to approve tool calls: `ToolApprovalRequested`.
+#[derive(Debug, Clone, Event)]
+pub struct ToolApprovalRequested {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The agent's type name.
+    pub agent: String,
+    /// The calls waiting for approval.
+    pub pending_approvals: Vec<crate::approvals::PendingApproval>,
+    /// The remembered conversation's ID.
+    pub conversation_id: Option<String>,
+    /// The conversation's participant.
+    pub conversation_user: Option<crate::conversations::Participant>,
+}
+
+/// The user's approval decisions ran: `ToolApprovalResolved`.
+#[derive(Debug, Clone, Event)]
+pub struct ToolApprovalResolved {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The agent's type name.
+    pub agent: String,
+    /// The results of the approved, edited and rejected calls.
+    pub tool_results: Vec<crate::data::ToolResult>,
+    /// The remembered conversation's ID.
+    pub conversation_id: Option<String>,
+    /// The conversation's participant.
+    pub conversation_user: Option<crate::conversations::Participant>,
+}
+
 /// A tool's handler failed: `ToolFailed`.
 #[derive(Debug, Clone, Event)]
 pub struct ToolFailed {

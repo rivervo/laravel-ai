@@ -917,6 +917,27 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         response: response.clone(),
     })
     .await?;
+    let conversation_user = agent.conversation().and_then(crate::conversations::ConversationState::participant);
+    if response.has_pending_approvals() {
+        events::dispatch(crate::events::ToolApprovalRequested {
+            invocation_id: invocation_id.clone(),
+            agent: agent_name.clone(),
+            pending_approvals: response.pending_approvals.clone(),
+            conversation_id: response.conversation_id.clone(),
+            conversation_user: conversation_user.clone(),
+        })
+        .await?;
+    }
+    if resuming {
+        events::dispatch(crate::events::ToolApprovalResolved {
+            invocation_id: invocation_id.clone(),
+            agent: agent_name.clone(),
+            tool_results: approval_results.clone(),
+            conversation_id: response.conversation_id.clone(),
+            conversation_user,
+        })
+        .await?;
+    }
     Ok(response)
     }
     .await;
@@ -1253,6 +1274,8 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let decisions = pending.decisions.clone();
     let attachments = pending.attachments.clone();
     let final_attempt = pending.final_attempt;
+    let approval_state = state.clone();
+    let approval_resuming = pending.decisions.is_some();
     let failed_prompt = prompt.clone();
     let failed_id = invocation_id.clone();
     let events = async_stream::try_stream! {
@@ -1520,8 +1543,31 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         yield end;
 
         let response = StreamedAgentResponse::from_events(id.clone(), all, stream_meta);
+        let (approvals, resolved) = (pending_approvals.clone(), approval_results.clone());
         remember_streamed(response.clone(), false, None, pending_approvals, approval_results).await?;
         events::dispatch(crate::events::AgentStreamed { invocation_id: id.clone(), prompt: prompt.clone(), response }).await?;
+        let conversation_id = approval_state.as_ref().and_then(crate::conversations::ConversationState::current);
+        let conversation_user = approval_state.as_ref().and_then(crate::conversations::ConversationState::participant);
+        if !approvals.is_empty() {
+            events::dispatch(crate::events::ToolApprovalRequested {
+                invocation_id: id.clone(),
+                agent: prompt.agent.clone(),
+                pending_approvals: approvals,
+                conversation_id: conversation_id.clone(),
+                conversation_user: conversation_user.clone(),
+            })
+            .await?;
+        }
+        if approval_resuming {
+            events::dispatch(crate::events::ToolApprovalResolved {
+                invocation_id: id.clone(),
+                agent: prompt.agent.clone(),
+                tool_results: resolved,
+                conversation_id,
+                conversation_user,
+            })
+            .await?;
+        }
     };
 
     // `recordAgentFailure()`: a failoverable error isn't the end while another provider is left
