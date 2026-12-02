@@ -18,6 +18,7 @@ mod lab;
 pub mod media;
 pub mod messages;
 mod provider;
+pub mod queued;
 mod responses;
 pub mod schema;
 pub mod stream;
@@ -80,15 +81,14 @@ macro_rules! queueable {
                         if let ::core::option::Option::Some(model) = prompt.model {
                             pending = pending.model(model);
                         }
-                        match channels {
-                            ::core::option::Option::Some(channels) => {
-                                pending.broadcast(channels).await?;
-                            }
-                            ::core::option::Option::None => {
-                                pending.await?;
-                            }
-                        }
-                        ::core::result::Result::Ok(())
+                        let response: ::std::boxed::Box<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync> =
+                            match channels {
+                                ::core::option::Option::Some(channels) => {
+                                    ::std::boxed::Box::new(pending.broadcast(channels).await?)
+                                }
+                                ::core::option::Option::None => ::std::boxed::Box::new(pending.await?),
+                            };
+                        ::core::result::Result::Ok(response)
                     })
                 },
             }

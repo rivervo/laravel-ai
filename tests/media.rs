@@ -6,8 +6,10 @@ use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_ai::events::{GeneratingImage, ImageFailed, ImageGenerated, ProviderFailedOver, TranscriptionGenerated};
 use laravel_ai::files;
-use laravel_ai::media::{FakeMediaResponse, TranscriptionResponse};
+use laravel_ai::media::{FakeImageResponse, FakeMediaResponse, ImageResponse, TranscriptionResponse};
+use laravel_ai::queued::{QueuedCatch, QueuedThen};
 use laravel_ai::{AiServiceProvider, Audio, Image, Lab, Transcription};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 fn create() -> Application {
@@ -386,6 +388,80 @@ async fn stored_images_get_a_random_name(_app: Application) -> laravel::Result<(
     assert_eq!(
         laravel::storage::disk("local")?.get("images/cat.png").await?.to_vec(),
         b"stored"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn fake_lists_mix_responses_and_functions(_app: Application) -> laravel::Result<()> {
+    let _fake = Image::fake([
+        FakeImageResponse::from(base64(b"first")),
+        FakeImageResponse::using(|prompt| Some(FakeMediaResponse::Content(base64(prompt.prompt.as_bytes())))),
+        FakeImageResponse::using(|_| None),
+    ]);
+
+    assert_eq!(Image::of("A")?.await?.first_image()?.content(), b"first");
+    assert_eq!(Image::of("Echo me")?.await?.first_image()?.content(), b"Echo me");
+    assert_eq!(Image::of("C")?.await?.first_image()?.content(), b"fake-image-content");
+    Ok(())
+}
+
+static STORED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(Serialize, Deserialize)]
+struct RememberImage {
+    label: String,
+}
+
+impl QueuedThen<ImageResponse> for RememberImage {
+    async fn call(self, response: &ImageResponse) -> laravel::Result<()> {
+        let content = String::from_utf8(response.first_image()?.content())?;
+        STORED.lock().unwrap().push(format!("{}: {content}", self.label));
+        Ok(())
+    }
+}
+
+laravel_ai::queued_then!(RememberImage => ImageResponse);
+
+#[derive(Serialize, Deserialize)]
+struct RememberError;
+
+impl QueuedCatch for RememberError {
+    async fn call(self, error: &laravel::Error) -> laravel::Result<()> {
+        STORED.lock().unwrap().push(format!("failed: {error}"));
+        Ok(())
+    }
+}
+
+laravel_ai::queued_catch!(RememberError);
+
+#[laravel::test(app = create)]
+async fn queued_generations_run_their_callbacks(_app: Application) -> laravel::Result<()> {
+    let _fake = Image::fake([base64(b"queued")]);
+
+    Image::of("A cat")?
+        .queue()
+        .then(RememberImage { label: "cat".into() })
+        .catch(RememberError)
+        .await?;
+
+    assert!(STORED.lock().unwrap().contains(&"cat: queued".to_owned()));
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn failed_queued_generations_run_their_catch_callbacks(_app: Application) -> laravel::Result<()> {
+    let _strict = Image::fake(Vec::<String>::new()).prevent_stray_images(true);
+
+    let _ = Image::of("A dog")?.queue().catch(RememberError).await;
+
+    assert!(
+        STORED
+            .lock()
+            .unwrap()
+            .contains(&"failed: Attempted image generation without a fake response.".to_owned()),
+        "{:?}",
+        STORED.lock().unwrap()
     );
     Ok(())
 }

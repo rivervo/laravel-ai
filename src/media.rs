@@ -15,6 +15,7 @@ use crate::error::AiError;
 use crate::events;
 use crate::files::{File, FileKind, FileSource};
 use crate::lab::{Provider, Providers};
+use crate::queued::{Callbacks, QueuedResponse};
 use crate::testing;
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -94,50 +95,86 @@ fn headers_of(map: &Map<String, Value>) -> Vec<(String, String)> {
 // Fakes
 // ---------------------------------------------------------------------------------------------
 
-/// What a faked generation returns: base64 image or audio, a transcription's text, or a whole
-/// response.
-#[derive(Debug, Clone)]
-pub enum FakeMediaResponse<R> {
+/// What a faked generation returns: base64 image or audio, a transcription's text, a whole
+/// response, or a function of the prompt that returns one of those, or `None` for a fake one.
+pub enum FakeMediaResponse<P, R> {
     /// Base64 content, or the text of a transcription.
     Content(String),
     /// A whole response.
     Response(R),
+    /// A function of the prompt: a closure in PHP's list of fake responses.
+    Using(Respond<P, R>),
 }
 
-impl<R> From<&str> for FakeMediaResponse<R> {
+impl<P, R: Clone> Clone for FakeMediaResponse<P, R> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Content(content) => Self::Content(content.clone()),
+            Self::Response(response) => Self::Response(response.clone()),
+            Self::Using(respond) => Self::Using(Arc::clone(respond)),
+        }
+    }
+}
+
+impl<P, R: std::fmt::Debug> std::fmt::Debug for FakeMediaResponse<P, R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Content(content) => formatter.debug_tuple("Content").field(content).finish(),
+            Self::Response(response) => formatter.debug_tuple("Response").field(response).finish(),
+            Self::Using(_) => formatter.write_str("Using(..)"),
+        }
+    }
+}
+
+impl<P, R> FakeMediaResponse<P, R> {
+    /// A response built from the prompt; `None` gives a fake one.
+    pub fn using(respond: impl Fn(&P) -> Option<Self> + Send + Sync + 'static) -> Self {
+        Self::Using(Arc::new(respond))
+    }
+}
+
+impl<P, R> From<&str> for FakeMediaResponse<P, R> {
     fn from(content: &str) -> Self {
         Self::Content(content.to_owned())
     }
 }
 
-impl<R> From<String> for FakeMediaResponse<R> {
+impl<P, R> From<String> for FakeMediaResponse<P, R> {
     fn from(content: String) -> Self {
         Self::Content(content)
     }
 }
 
-impl From<ImageResponse> for FakeMediaResponse<ImageResponse> {
+impl From<ImageResponse> for FakeMediaResponse<ImagePrompt, ImageResponse> {
     fn from(response: ImageResponse) -> Self {
         Self::Response(response)
     }
 }
 
-impl From<AudioResponse> for FakeMediaResponse<AudioResponse> {
+impl From<AudioResponse> for FakeMediaResponse<AudioPrompt, AudioResponse> {
     fn from(response: AudioResponse) -> Self {
         Self::Response(response)
     }
 }
 
-impl From<TranscriptionResponse> for FakeMediaResponse<TranscriptionResponse> {
+impl From<TranscriptionResponse> for FakeMediaResponse<TranscriptionPrompt, TranscriptionResponse> {
     fn from(response: TranscriptionResponse) -> Self {
         Self::Response(response)
     }
 }
 
-type Respond<P, R> = Arc<dyn Fn(&P) -> Option<FakeMediaResponse<R>> + Send + Sync>;
+/// A fake response of [`Image::fake`].
+pub type FakeImageResponse = FakeMediaResponse<ImagePrompt, ImageResponse>;
+/// A fake response of [`Audio::fake`].
+pub type FakeAudioResponse = FakeMediaResponse<AudioPrompt, AudioResponse>;
+/// A fake response of [`Transcription::fake`].
+pub type FakeTranscriptionResponse = FakeMediaResponse<TranscriptionPrompt, TranscriptionResponse>;
+
+/// A function that answers a faked prompt.
+pub type Respond<P, R> = Arc<dyn Fn(&P) -> Option<FakeMediaResponse<P, R>> + Send + Sync>;
 
 enum Responses<P, R> {
-    List(Vec<FakeMediaResponse<R>>),
+    List(Vec<FakeMediaResponse<P, R>>),
     Using(Respond<P, R>),
 }
 
@@ -150,12 +187,17 @@ struct FakeGateway<P, R> {
 
 impl<P, R: Clone> FakeGateway<P, R> {
     /// `nextResponse()`: the next response, or `None` when there's none left.
-    fn next(&mut self, prompt: &P) -> Option<FakeMediaResponse<R>> {
+    fn next(&mut self, prompt: &P) -> Option<FakeMediaResponse<P, R>> {
         let response = match &self.responses {
             Responses::List(list) => list.get(self.index).cloned(),
             Responses::Using(respond) => respond(prompt),
         };
         self.index += 1;
+        // `marshalResponse()`: a closure gives the response.
+        let mut response = response;
+        while let Some(FakeMediaResponse::Using(respond)) = response {
+            response = respond(prompt);
+        }
         response
     }
 }
@@ -239,14 +281,16 @@ macro_rules! assertions {
         impl $type {
             /// Fakes the generations of the running application, answered with `responses` in
             /// order, then with fake ones: `fake([...])`.
-            pub fn fake<T: Into<FakeMediaResponse<$response>>>(responses: impl IntoIterator<Item = T>) -> $fake {
+            pub fn fake<T: Into<FakeMediaResponse<$prompt, $response>>>(
+                responses: impl IntoIterator<Item = T>,
+            ) -> $fake {
                 Self::fake_with(Responses::List(responses.into_iter().map(Into::into).collect()))
             }
 
             /// Fakes the generations, answered by `respond`, or with a fake response for `None`:
             /// `fake(fn ($prompt) => ...)`.
             pub fn fake_using(
-                respond: impl Fn(&$prompt) -> Option<FakeMediaResponse<$response>> + Send + Sync + 'static,
+                respond: impl Fn(&$prompt) -> Option<FakeMediaResponse<$prompt, $response>> + Send + Sync + 'static,
             ) -> $fake {
                 Self::fake_with(Responses::Using(Arc::new(respond)))
             }
@@ -837,22 +881,21 @@ impl PendingImageGeneration {
         .await
     }
 
-    /// Generates the image on the queue: `queue()`.
-    ///
-    /// # Errors
-    ///
-    /// Fails for an attachment that isn't a local or stored image, or when the job can't be
-    /// dispatched.
-    pub async fn queue(self) -> laravel::Result<()> {
+    /// Generates the image on the queue, once the returned [`QueuedResponse`] is awaited:
+    /// `queue()`. Awaiting it fails for an attachment that isn't a local or stored image, or when
+    /// the job can't be dispatched.
+    pub fn queue(self) -> QueuedResponse<ImageResponse> {
         let queueable = |file: &File| {
             file.kind == FileKind::Image && matches!(file.source, FileSource::Local { .. } | FileSource::Stored { .. })
         };
         if !self.attachments.iter().all(queueable) {
-            return Err(AiError::Unsupported(
-                "Only local images or images stored on a filesystem disk may be attachments for queued image generations."
-                    .into(),
-            )
-            .into());
+            return QueuedResponse::failed(
+                AiError::Unsupported(
+                    "Only local images or images stored on a filesystem disk may be attachments for queued image generations."
+                        .into(),
+                )
+                .into(),
+            );
         }
         let prompt = QueuedImagePrompt {
             prompt: self.prompt,
@@ -866,13 +909,17 @@ impl PendingImageGeneration {
         if Image::is_faked() {
             with_fakes(|fakes| fakes.images.queued.push(prompt.clone()));
         }
-        GenerateImage {
-            prompt,
-            headers: self.headers.queued(),
-        }
-        .dispatch()
-        .await?;
-        Ok(())
+        let headers = self.headers.queued();
+        QueuedResponse::dispatching(move |callbacks| async move {
+            GenerateImage {
+                prompt,
+                headers,
+                callbacks,
+            }
+            .dispatch()
+            .await?;
+            Ok(())
+        })
     }
 }
 
@@ -958,6 +1005,7 @@ fn fake_image(provider: &Provider, model: &str, prompt: &ImagePrompt) -> laravel
     let content = match response {
         Some(FakeMediaResponse::Response(response)) => return Ok(response),
         Some(FakeMediaResponse::Content(content)) => content,
+        Some(FakeMediaResponse::Using(_)) => unreachable!("closures are called by `next`"),
         None if prevent => {
             return Err(AiError::Unsupported("Attempted image generation without a fake response.".into()).into());
         }
@@ -973,6 +1021,7 @@ fn fake_image(provider: &Provider, model: &str, prompt: &ImagePrompt) -> laravel
 /// Generates a queued image: the `GenerateImage` job.
 #[derive(Debug, Clone, Serialize, Deserialize, laravel::queue::Queueable)]
 pub struct GenerateImage {
+    callbacks: Callbacks,
     prompt: QueuedImagePrompt,
     headers: Map<String, Value>,
 }
@@ -991,8 +1040,12 @@ impl GenerateImage {
         if let Some(providers) = prompt.providers {
             pending.providers = Providers(providers);
         }
-        pending.generate().await?;
-        Ok(())
+        let response = pending.generate().await?;
+        self.callbacks.then(&response).await
+    }
+
+    async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+        self.callbacks.catch(error).await
     }
 }
 
@@ -1222,12 +1275,9 @@ impl PendingAudioGeneration {
         .await
     }
 
-    /// Generates the speech on the queue: `queue()`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the job can't be dispatched.
-    pub async fn queue(self) -> laravel::Result<()> {
+    /// Generates the speech on the queue, once the returned [`QueuedResponse`] is awaited:
+    /// `queue()`.
+    pub fn queue(self) -> QueuedResponse<AudioResponse> {
         let prompt = QueuedAudioPrompt {
             text: self.text,
             voice: self.voice,
@@ -1239,13 +1289,17 @@ impl PendingAudioGeneration {
         if Audio::is_faked() {
             with_fakes(|fakes| fakes.audio.queued.push(prompt.clone()));
         }
-        GenerateAudio {
-            prompt,
-            headers: self.headers.queued(),
-        }
-        .dispatch()
-        .await?;
-        Ok(())
+        let headers = self.headers.queued();
+        QueuedResponse::dispatching(move |callbacks| async move {
+            GenerateAudio {
+                prompt,
+                headers,
+                callbacks,
+            }
+            .dispatch()
+            .await?;
+            Ok(())
+        })
     }
 }
 
@@ -1330,6 +1384,7 @@ fn fake_audio(provider: &Provider, model: &str, prompt: &AudioPrompt) -> laravel
     let content = match response {
         Some(FakeMediaResponse::Response(response)) => return Ok(response),
         Some(FakeMediaResponse::Content(content)) => content,
+        Some(FakeMediaResponse::Using(_)) => unreachable!("closures are called by `next`"),
         None if prevent => {
             return Err(AiError::Unsupported("Attempted audio generation without a fake response.".into()).into());
         }
@@ -1346,6 +1401,7 @@ fn fake_audio(provider: &Provider, model: &str, prompt: &AudioPrompt) -> laravel
 /// Generates queued speech: the `GenerateAudio` job.
 #[derive(Debug, Clone, Serialize, Deserialize, laravel::queue::Queueable)]
 pub struct GenerateAudio {
+    callbacks: Callbacks,
     prompt: QueuedAudioPrompt,
     headers: Map<String, Value>,
 }
@@ -1363,8 +1419,12 @@ impl GenerateAudio {
         if let Some(providers) = prompt.providers {
             pending.providers = Providers(providers);
         }
-        pending.generate().await?;
-        Ok(())
+        let response = pending.generate().await?;
+        self.callbacks.then(&response).await
+    }
+
+    async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+        self.callbacks.catch(error).await
     }
 }
 
@@ -1588,18 +1648,18 @@ impl PendingTranscriptionGeneration {
         .await
     }
 
-    /// Transcribes the audio on the queue: `queue()`.
-    ///
-    /// # Errors
-    ///
-    /// Fails for audio that isn't a local or stored file, or when the job can't be dispatched.
-    pub async fn queue(self) -> laravel::Result<()> {
+    /// Transcribes the audio on the queue, once the returned [`QueuedResponse`] is awaited:
+    /// `queue()`. Awaiting it fails for audio that isn't a local or stored file, or when the job
+    /// can't be dispatched.
+    pub fn queue(self) -> QueuedResponse<TranscriptionResponse> {
         if !matches!(self.audio.source, FileSource::Local { .. } | FileSource::Stored { .. }) {
-            return Err(AiError::Unsupported(
-                "Only local audio or audio stored on a filesystem disk may be attachments for queued transcription generations."
-                    .into(),
-            )
-            .into());
+            return QueuedResponse::failed(
+                AiError::Unsupported(
+                    "Only local audio or audio stored on a filesystem disk may be attachments for queued transcription generations."
+                        .into(),
+                )
+                .into(),
+            );
         }
         let prompt = QueuedTranscriptionPrompt {
             audio: self.audio,
@@ -1612,13 +1672,17 @@ impl PendingTranscriptionGeneration {
         if Transcription::is_faked() {
             with_fakes(|fakes| fakes.transcriptions.queued.push(prompt.clone()));
         }
-        GenerateTranscription {
-            prompt,
-            headers: self.headers.queued(),
-        }
-        .dispatch()
-        .await?;
-        Ok(())
+        let headers = self.headers.queued();
+        QueuedResponse::dispatching(move |callbacks| async move {
+            GenerateTranscription {
+                prompt,
+                headers,
+                callbacks,
+            }
+            .dispatch()
+            .await?;
+            Ok(())
+        })
     }
 }
 
@@ -1707,6 +1771,7 @@ fn fake_transcription(
     let text = match response {
         Some(FakeMediaResponse::Response(response)) => return Ok(response),
         Some(FakeMediaResponse::Content(text)) => text,
+        Some(FakeMediaResponse::Using(_)) => unreachable!("closures are called by `next`"),
         None if prevent => {
             return Err(
                 AiError::Unsupported("Attempted transcription generation without a fake response.".into()).into(),
@@ -1730,6 +1795,7 @@ fn fake_transcription(
 /// Transcribes queued audio: the `GenerateTranscription` job.
 #[derive(Debug, Clone, Serialize, Deserialize, laravel::queue::Queueable)]
 pub struct GenerateTranscription {
+    callbacks: Callbacks,
     prompt: QueuedTranscriptionPrompt,
     headers: Map<String, Value>,
 }
@@ -1749,8 +1815,12 @@ impl GenerateTranscription {
         if let Some(providers) = prompt.providers {
             pending.providers = Providers(providers);
         }
-        pending.generate().await?;
-        Ok(())
+        let response = pending.generate().await?;
+        self.callbacks.then(&response).await
+    }
+
+    async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+        self.callbacks.catch(error).await
     }
 }
 

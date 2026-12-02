@@ -123,7 +123,11 @@ impl StoredChannel {
 /// How a registered agent runs a queued prompt.
 #[doc(hidden)]
 pub type QueuedRun =
-    fn(Value, QueuedAgentPrompt, Option<Vec<Channel>>) -> futures_util::future::BoxFuture<'static, laravel::Result<()>>;
+    fn(
+        Value,
+        QueuedAgentPrompt,
+        Option<Vec<Channel>>,
+    ) -> futures_util::future::BoxFuture<'static, laravel::Result<Box<dyn std::any::Any + Send + Sync>>>;
 
 /// An agent type that may be queued, registered with [`queueable!`](crate::queueable).
 #[doc(hidden)]
@@ -138,6 +142,7 @@ inventory::collect!(QueueableAgent);
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, laravel::queue::Queueable)]
 pub struct InvokeAgent {
     agent: String,
+    callbacks: crate::queued::Callbacks,
     payload: Value,
     prompt: QueuedAgentPrompt,
     channels: Option<Vec<StoredChannel>>,
@@ -164,7 +169,12 @@ impl InvokeAgent {
             ),
             None => None,
         };
-        (registration.run)(self.payload, self.prompt, channels).await
+        let response = (registration.run)(self.payload, self.prompt, channels).await?;
+        self.callbacks.then(&*response).await
+    }
+
+    async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+        self.callbacks.catch(error).await
     }
 }
 
@@ -174,9 +184,11 @@ pub(crate) async fn dispatch(
     payload: Value,
     prompt: QueuedAgentPrompt,
     channels: Option<&[Channel]>,
+    callbacks: crate::queued::Callbacks,
 ) -> laravel::Result<()> {
     InvokeAgent {
         agent: agent.to_owned(),
+        callbacks,
         payload,
         prompt,
         channels: channels.map(|channels| channels.iter().map(StoredChannel::of).collect()),

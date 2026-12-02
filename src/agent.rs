@@ -274,26 +274,27 @@ impl<A: Agent> PendingPrompt<'_, A> {
         self.broadcast(channels).await
     }
 
-    /// Prompts the agent on a queue worker: `queue()`. The agent must be declared with
-    /// [`queueable!`](crate::queueable).
-    ///
-    /// # Errors
-    ///
-    /// Fails when the agent isn't queueable or the job can't be dispatched.
-    pub async fn queue(self) -> laravel::Result<()> {
-        self.queue_with(None).await
+    /// Prompts the agent on a queue worker, once the returned
+    /// [`QueuedResponse`](crate::queued::QueuedResponse) is awaited: `queue()`. The agent must be
+    /// declared with [`queueable!`](crate::queueable). Awaiting it fails when the agent isn't
+    /// queueable or the job can't be dispatched.
+    pub fn queue(self) -> crate::queued::QueuedResponse<crate::responses::AgentResponse> {
+        self.queue_with(None)
     }
 
-    /// Streams and broadcasts the answer on a queue worker: `broadcastOnQueue()`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the agent isn't queueable or the job can't be dispatched.
-    pub async fn broadcast_on_queue(self, channels: Vec<laravel::broadcast::Channel>) -> laravel::Result<()> {
-        self.queue_with(Some(channels)).await
+    /// Streams and broadcasts the answer on a queue worker, once the returned
+    /// [`QueuedResponse`](crate::queued::QueuedResponse) is awaited: `broadcastOnQueue()`.
+    pub fn broadcast_on_queue(
+        self,
+        channels: Vec<laravel::broadcast::Channel>,
+    ) -> crate::queued::QueuedResponse<crate::stream::StreamedAgentResponse> {
+        self.queue_with(Some(channels))
     }
 
-    async fn queue_with(self, channels: Option<Vec<laravel::broadcast::Channel>>) -> laravel::Result<()> {
+    fn queue_with<R: 'static>(
+        self,
+        channels: Option<Vec<laravel::broadcast::Channel>>,
+    ) -> crate::queued::QueuedResponse<R> {
         let queued = crate::broadcasting::QueuedAgentPrompt {
             prompt: self.prompt.clone(),
             provider: self.provider.clone(),
@@ -302,13 +303,20 @@ impl<A: Agent> PendingPrompt<'_, A> {
         if testing::is_faked::<A>() {
             testing::state().with(|state| state.queued.entry(TypeId::of::<A>()).or_default().push(queued.clone()));
         }
-        let (name, payload) = self.agent.__queue_payload().ok_or_else(|| {
+        let payload = self.agent.__queue_payload().ok_or_else(|| {
             crate::error::AiError::Unsupported(format!(
                 "The agent [{}] isn't queueable: declare it with `laravel_ai::queueable!`.",
                 type_name::<A>()
             ))
-        })??;
-        crate::broadcasting::dispatch(name, payload, queued, channels.as_deref()).await
+            .into()
+        });
+        let (name, payload) = match payload.and_then(|payload| payload) {
+            Ok(payload) => payload,
+            Err(error) => return crate::queued::QueuedResponse::failed(error),
+        };
+        crate::queued::QueuedResponse::dispatching(move |callbacks| async move {
+            crate::broadcasting::dispatch(name, payload, queued, channels.as_deref(), callbacks).await
+        })
     }
 
     /// The providers and models to try, in order: `getProvidersAndModelsForFailover()`.
