@@ -165,7 +165,10 @@ pub trait RemembersConversations: Agent + Sized {
     {
         let participant = Participant::model(user);
         async move {
-            let id = latest_conversation_id(&participant, std::any::type_name::<Self>()).await?;
+            let id = store()
+                .await
+                .latest_conversation_id(&participant, std::any::type_name::<Self>())
+                .await?;
             let state = self.conversation_state();
             *state.participant.lock().expect("the conversation state") = Some(participant);
             *state.id.lock().expect("the conversation state") = id;
@@ -207,7 +210,7 @@ fn keys(participant: Option<&Participant>) -> (Option<String>, Option<i64>) {
 }
 
 /// `latestConversationId()`.
-pub(crate) async fn latest_conversation_id(participant: &Participant, agent: &str) -> laravel::Result<Option<String>> {
+async fn db_latest_conversation_id(participant: &Participant, agent: &str) -> laravel::Result<Option<String>> {
     let (kind, id) = keys(Some(participant));
     messages()
         .filter(col("participant_type").eq(kind))
@@ -219,7 +222,7 @@ pub(crate) async fn latest_conversation_id(participant: &Participant, agent: &st
 }
 
 /// `storeConversation()`.
-pub(crate) async fn store_conversation(
+async fn db_store_conversation(
     participant: Option<&Participant>,
     title: &str,
     id: Option<String>,
@@ -264,7 +267,7 @@ fn message_row(id: &str, conversation_id: &str, participant: Option<&Participant
 }
 
 /// `storeUserMessage()`.
-pub(crate) async fn store_user_message(
+async fn db_store_user_message(
     conversation_id: &str,
     participant: Option<&Participant>,
     agent: &str,
@@ -353,7 +356,7 @@ fn content_for(steps: &[Value]) -> String {
 
 /// `storeAssistantMessage()`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn store_assistant_message(
+async fn db_store_assistant_message(
     conversation_id: &str,
     participant: Option<&Participant>,
     agent: &str,
@@ -411,7 +414,7 @@ pub(crate) async fn store_assistant_message(
 
 /// `getLatestConversationMessages()`: the newest `limit` messages, oldest first, with each
 /// assistant turn as its steps' messages and tool results.
-pub(crate) async fn latest_messages(conversation_id: &str, limit: usize) -> laravel::Result<Vec<Message>> {
+async fn db_latest_messages(conversation_id: &str, limit: usize) -> laravel::Result<Vec<Message>> {
     let rows: Vec<(String, String, String, String, String, String)> = messages()
         .filter(col("conversation_id").eq(conversation_id.to_owned()))
         .order_by(col("id").desc())
@@ -527,7 +530,7 @@ pub(crate) fn turn_for(state: Option<&ConversationState>) -> Option<Turn> {
 /// The stored history a remembering agent prompts with: its `messages()`.
 pub(crate) async fn history(state: Option<&ConversationState>, max_messages: usize) -> laravel::Result<Vec<Message>> {
     match state.and_then(ConversationState::current) {
-        Some(id) => latest_messages(&id, max_messages).await,
+        Some(id) => store().await.latest_conversation_messages(&id, max_messages).await,
         None => Ok(Vec::new()),
     }
 }
@@ -639,32 +642,36 @@ pub(crate) async fn remember_parts(
         return Ok(None);
     }
     let participant = turn.participant.as_ref();
+    let store = store().await;
     if turn.pending_id.is_some() || state.current().is_none() {
         let title = generate_title(prompt, provider, faked).await;
-        let id = store_conversation(participant, &title, turn.pending_id.clone()).await?;
+        let id = store
+            .store_conversation(participant, &title, turn.pending_id.clone())
+            .await?;
         state.set_id(id);
     }
     let conversation_id = state.current().expect("a conversation");
-    store_user_message(&conversation_id, participant, agent, prompt, &turn.attachments).await?;
-    store_assistant_message(
-        &conversation_id,
-        participant,
+    store
+        .store_user_message(&conversation_id, participant, agent, prompt, &turn.attachments)
+        .await?;
+    let answer = StoredAnswer {
         agent,
         text,
         steps,
         usage,
         meta,
         structured,
-        error,
         pending,
-    )
-    .await?;
+        resuming: false,
+    };
+    store
+        .store_assistant_message(&conversation_id, participant, answer, error)
+        .await?;
     Ok(Some(conversation_id))
 }
 
-/// Records a resumed turn into the paused row it continues: `storeApprovalResults()` and
-/// `resumePausedRow()`. The decided calls get their results, the new steps are appended, and the
-/// row's usage, content and status are updated.
+/// Records a resumed turn: `storeApprovalResults()`, then `storeAssistantMessage()`, which
+/// continues the paused row.
 pub(crate) async fn remember_resumed(
     state: &ConversationState,
     approval_results: &[ToolResult],
@@ -674,21 +681,50 @@ pub(crate) async fn remember_resumed(
     let Some(conversation_id) = state.current() else {
         return Ok(None);
     };
-    let paused: Option<(String, String, String, String)> = messages()
-        .filter(col("conversation_id").eq(conversation_id.clone()))
+    let store = store().await;
+    store.store_approval_results(&conversation_id, approval_results).await?;
+    let participant = state.participant();
+    let answer = StoredAnswer {
+        agent: "",
+        text: &response.text,
+        steps: &response.steps,
+        usage: &response.usage,
+        meta: &response.meta,
+        structured: response.structured.is_some(),
+        pending: &response.pending_approvals,
+        resuming: true,
+    };
+    store
+        .store_assistant_message(&conversation_id, participant.as_ref(), answer, error)
+        .await?;
+    Ok(Some(conversation_id))
+}
+
+/// The paused assistant row of a conversation: `pausedRowFor()`.
+async fn paused_row(conversation_id: &str) -> laravel::Result<Option<(String, String, String, String)>> {
+    messages()
+        .filter(col("conversation_id").eq(conversation_id.to_owned()))
         .filter(col("role").eq("assistant"))
         .filter(col("status").eq("paused"))
         .order_by(col("id").desc())
         .select([col("id"), col("content"), col("steps"), col("usage")])
         .first()
-        .await?;
-    let Some((row_id, old_content, old_steps, old_usage)) = paused else {
-        return Ok(Some(conversation_id));
-    };
-    let mut steps: Vec<Value> = serde_json::from_str::<Value>(&old_steps)
+        .await
+}
+
+fn decoded_steps(steps: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(steps)
         .ok()
         .and_then(|steps| steps.as_array().cloned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `storeApprovalResults()`: the decided calls of the paused row get their results.
+async fn db_store_approval_results(conversation_id: &str, approval_results: &[ToolResult]) -> laravel::Result<()> {
+    let Some((row_id, _, old_steps, _)) = paused_row(conversation_id).await? else {
+        return Ok(());
+    };
+    let mut steps = decoded_steps(&old_steps);
     for step in &mut steps {
         if let Some(calls) = step["tool_calls"].as_array_mut() {
             for call in calls {
@@ -701,10 +737,31 @@ pub(crate) async fn remember_resumed(
             }
         }
     }
-    for step in &response.steps {
+    messages()
+        .filter(col("id").eq(row_id))
+        .update(
+            Values::new()
+                .set("steps", Value::Array(steps).to_string())
+                .set("updated_at", laravel::now().timestamp()),
+        )
+        .await?;
+    Ok(())
+}
+
+/// `resumePausedRow()`: the new steps are appended to the paused row, and its usage, content
+/// and status updated.
+async fn db_resume_paused_row(
+    conversation_id: &str,
+    paused: (String, String, String, String),
+    answer: &StoredAnswer<'_>,
+    error: Option<&str>,
+) -> laravel::Result<String> {
+    let (row_id, old_content, old_steps, old_usage) = paused;
+    let mut steps = decoded_steps(&old_steps);
+    for step in answer.steps {
         steps.push(json!({
             "content": step.text,
-            "tool_calls": tool_calls_for(&step.tool_calls, &step.tool_results, &response.pending_approvals),
+            "tool_calls": tool_calls_for(&step.tool_calls, &step.tool_results, answer.pending),
             "reasoning": step.reasoning,
             "replay_blocks": [],
             "provider_tool_calls": [],
@@ -715,27 +772,415 @@ pub(crate) async fn remember_resumed(
         content = old_content;
     }
     let previous: TextUsage = serde_json::from_str(&old_usage).unwrap_or_default();
-    let mut meta = serde_json::to_value(&response.meta).unwrap_or_else(|_| json!({}));
+    let mut meta = serde_json::to_value(answer.meta).unwrap_or_else(|_| json!({}));
     if let Some(error) = error {
         meta["error"] = json!(error);
     }
     messages()
-        .filter(col("id").eq(row_id))
+        .filter(col("id").eq(row_id.clone()))
         .update(
             Values::new()
                 .set("content", content)
                 .set("steps", Value::Array(steps).to_string())
                 .set(
                     "usage",
-                    serde_json::to_string(&previous.add(&response.usage)).unwrap_or_default(),
+                    serde_json::to_string(&previous.add(answer.usage)).unwrap_or_default(),
                 )
                 .set("meta", meta.to_string())
-                .set("status", status_for(error, &response.pending_approvals).to_owned())
+                .set("status", status_for(error, answer.pending).to_owned())
                 .set("updated_at", laravel::now().timestamp()),
         )
         .await?;
-    touch(&conversation_id).await?;
-    Ok(Some(conversation_id))
+    touch(conversation_id).await?;
+    Ok(row_id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------------------------
+
+/// A stored message's status: `MessageStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageStatus {
+    /// `completed`.
+    Completed,
+    /// `failed`.
+    Failed,
+    /// `paused`, waiting for tool approvals.
+    Paused,
+}
+
+impl MessageStatus {
+    /// The status's value.
+    #[must_use]
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Paused => "paused",
+        }
+    }
+
+    /// `MessageStatus::from()`, completed for an unknown value.
+    #[must_use]
+    pub fn from_value(value: &str) -> Self {
+        match value {
+            "failed" => Self::Failed,
+            "paused" => Self::Paused,
+            _ => Self::Completed,
+        }
+    }
+}
+
+/// A message as stored: `Laravel\Ai\Storage\StoredMessage`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMessage {
+    /// The ID.
+    pub id: String,
+    /// `user` or `assistant`.
+    pub role: String,
+    /// The text.
+    pub content: String,
+    /// When it was stored, as the database gives it.
+    pub created_at: Option<String>,
+    /// The usage.
+    pub usage: Value,
+    /// The meta.
+    pub meta: Value,
+    /// The steps.
+    pub steps: Vec<Value>,
+    /// The status.
+    pub status: MessageStatus,
+    /// The attachments.
+    pub attachments: Vec<Value>,
+}
+
+impl StoredMessage {
+    fn decoded(json: &str) -> Value {
+        serde_json::from_str::<Value>(json)
+            .ok()
+            .filter(|value| value.is_object() || value.is_array())
+            .unwrap_or_else(|| json!([]))
+    }
+
+    fn list(json: &str) -> Vec<Value> {
+        match Self::decoded(json) {
+            Value::Array(items) => items,
+            Value::Object(items) => items.into_iter().map(|(_, item)| item).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The message as JSON: `toArray()`.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "role": self.role,
+            "content": self.content,
+            "created_at": self.created_at,
+            "usage": self.usage,
+            "meta": self.meta,
+            "steps": self.steps,
+            "status": self.status.value(),
+            "attachments": self.attachments,
+        })
+    }
+}
+
+/// The answer of a turn, to store: `AgentPrompt` and `AgentResponse` as
+/// `storeAssistantMessage()` reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredAnswer<'a> {
+    /// The agent's type name.
+    pub agent: &'a str,
+    /// The text.
+    pub text: &'a str,
+    /// The steps.
+    pub steps: &'a [Step],
+    /// The usage.
+    pub usage: &'a TextUsage,
+    /// The meta.
+    pub meta: &'a Meta,
+    /// Whether the answer is structured output.
+    pub structured: bool,
+    /// The calls waiting for approval.
+    pub pending: &'a [crate::approvals::PendingApproval],
+    /// Whether it continues a run paused for approvals: `$prompt->hasApprovalDecisions()`.
+    pub resuming: bool,
+}
+
+/// Where conversations are kept: `Laravel\Ai\Contracts\ConversationStore`, with the optional
+/// `PaginatesConversations` and `VerifiesConversationOwnership` methods. Register your own with
+/// [`ConversationStoreBinding`].
+pub trait ConversationStore: Send + Sync + 'static {
+    /// The participant's latest conversation with the agent: `latestConversationId()`.
+    fn latest_conversation_id<'a>(
+        &'a self,
+        participant: &'a Participant,
+        agent: &'a str,
+    ) -> BoxFuture<'a, laravel::Result<Option<String>>>;
+
+    /// Stores a new conversation and returns its ID: `storeConversation()`.
+    fn store_conversation<'a>(
+        &'a self,
+        participant: Option<&'a Participant>,
+        title: &'a str,
+        id: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<String>>;
+
+    /// Stores the user's message and returns its ID: `storeUserMessage()`.
+    fn store_user_message<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        participant: Option<&'a Participant>,
+        agent: &'a str,
+        content: &'a str,
+        attachments: &'a [crate::files::File],
+    ) -> BoxFuture<'a, laravel::Result<String>>;
+
+    /// Stores the agent's answer, or continues the paused row a resumed run answers:
+    /// `storeAssistantMessage()`.
+    fn store_assistant_message<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        participant: Option<&'a Participant>,
+        answer: StoredAnswer<'a>,
+        error: Option<&'a str>,
+    ) -> BoxFuture<'a, laravel::Result<Option<String>>>;
+
+    /// The newest messages, oldest first: `getLatestConversationMessages()`.
+    fn latest_conversation_messages<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, laravel::Result<Vec<Message>>>;
+
+    /// Records the results of the approved, edited and rejected calls: `storeApprovalResults()`.
+    fn store_approval_results<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        results: &'a [ToolResult],
+    ) -> BoxFuture<'a, laravel::Result<()>>;
+
+    /// Whether the conversation belongs to the participant, or `None` for a store that can't
+    /// tell: `VerifiesConversationOwnership::conversationBelongsTo()`.
+    fn conversation_belongs_to<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        participant: Option<&'a Participant>,
+    ) -> BoxFuture<'a, laravel::Result<Option<bool>>> {
+        let _ = (conversation_id, participant);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// A page of the conversation's messages, newest first, or `None` for a store that doesn't
+    /// paginate: `PaginatesConversations::paginateConversationMessages()`.
+    fn paginate_conversation_messages<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        per_page: u64,
+        cursor_name: &'a str,
+        cursor: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<Option<laravel::pagination::CursorPaginator<StoredMessage>>>> {
+        let _ = (conversation_id, per_page, cursor_name, cursor);
+        Box::pin(async { Ok(None) })
+    }
+}
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The conversations in the `agent_conversations` and `agent_conversation_messages` tables:
+/// `DatabaseConversationStore`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DatabaseConversationStore;
+
+impl ConversationStore for DatabaseConversationStore {
+    fn latest_conversation_id<'a>(
+        &'a self,
+        participant: &'a Participant,
+        agent: &'a str,
+    ) -> BoxFuture<'a, laravel::Result<Option<String>>> {
+        Box::pin(db_latest_conversation_id(participant, agent))
+    }
+
+    fn store_conversation<'a>(
+        &'a self,
+        participant: Option<&'a Participant>,
+        title: &'a str,
+        id: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<String>> {
+        Box::pin(db_store_conversation(participant, title, id))
+    }
+
+    fn store_user_message<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        participant: Option<&'a Participant>,
+        agent: &'a str,
+        content: &'a str,
+        attachments: &'a [crate::files::File],
+    ) -> BoxFuture<'a, laravel::Result<String>> {
+        Box::pin(db_store_user_message(
+            conversation_id,
+            participant,
+            agent,
+            content,
+            attachments,
+        ))
+    }
+
+    fn store_assistant_message<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        participant: Option<&'a Participant>,
+        answer: StoredAnswer<'a>,
+        error: Option<&'a str>,
+    ) -> BoxFuture<'a, laravel::Result<Option<String>>> {
+        Box::pin(async move {
+            if answer.resuming
+                && let Some(paused) = paused_row(conversation_id).await?
+            {
+                return db_resume_paused_row(conversation_id, paused, &answer, error)
+                    .await
+                    .map(Some);
+            }
+            db_store_assistant_message(
+                conversation_id,
+                participant,
+                answer.agent,
+                answer.text,
+                answer.steps,
+                answer.usage,
+                answer.meta,
+                answer.structured,
+                error,
+                answer.pending,
+            )
+            .await
+            .map(Some)
+        })
+    }
+
+    fn latest_conversation_messages<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, laravel::Result<Vec<Message>>> {
+        Box::pin(db_latest_messages(conversation_id, limit))
+    }
+
+    fn store_approval_results<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        results: &'a [ToolResult],
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(db_store_approval_results(conversation_id, results))
+    }
+
+    fn conversation_belongs_to<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        participant: Option<&'a Participant>,
+    ) -> BoxFuture<'a, laravel::Result<Option<bool>>> {
+        Box::pin(async move {
+            let Some(participant) = participant else {
+                return Ok(Some(false));
+            };
+            let (kind, key) = keys(Some(participant));
+            let Some(key) = key else {
+                return Ok(Some(false));
+            };
+            let found: Option<String> = conversations()
+                .filter(col("id").eq(conversation_id.to_owned()))
+                .filter(col("participant_type").eq(kind))
+                .filter(col("participant_id").eq(key))
+                .value("id")
+                .await?;
+            Ok(Some(found.is_some()))
+        })
+    }
+
+    fn paginate_conversation_messages<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        per_page: u64,
+        cursor_name: &'a str,
+        cursor: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<Option<laravel::pagination::CursorPaginator<StoredMessage>>>> {
+        Box::pin(async move {
+            type Row = (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
+            let mut page = messages()
+                .filter(col("conversation_id").eq(conversation_id.to_owned()))
+                .order_by(col("id").desc())
+                .select([
+                    col("id"),
+                    col("role"),
+                    col("content"),
+                    col("created_at"),
+                    col("usage"),
+                    col("meta"),
+                    col("steps"),
+                    col("status"),
+                    col("attachments"),
+                ])
+                .cursor_paginate::<Row>(per_page)
+                .cursor_name(cursor_name);
+            if let Some(cursor) = cursor {
+                page = page.cursor(cursor);
+            }
+            let page = page.await?;
+            Ok(Some(page.map(
+                |(id, role, content, created_at, usage, meta, steps, status, attachments)| StoredMessage {
+                    id,
+                    role,
+                    content: content.unwrap_or_default(),
+                    created_at: created_at.filter(|value| !value.is_empty()),
+                    usage: StoredMessage::decoded(usage.as_deref().unwrap_or_default()),
+                    meta: StoredMessage::decoded(meta.as_deref().unwrap_or_default()),
+                    steps: StoredMessage::list(steps.as_deref().unwrap_or_default()),
+                    status: MessageStatus::from_value(status.as_deref().unwrap_or_default()),
+                    attachments: StoredMessage::list(attachments.as_deref().unwrap_or_default()),
+                },
+            )))
+        })
+    }
+}
+
+/// Your own [`ConversationStore`], registered in the container instead of
+/// [`DatabaseConversationStore`]: `$app->bind(ConversationStore::class, ...)`.
+///
+/// ```ignore
+/// fn register(&self, app: &mut laravel::container::Registrar) {
+///     app.instance(ConversationStoreBinding::new(RedisConversationStore::default()));
+/// }
+/// ```
+#[derive(Clone)]
+pub struct ConversationStoreBinding(std::sync::Arc<dyn ConversationStore>);
+
+impl ConversationStoreBinding {
+    /// Binds `store`.
+    pub fn new(store: impl ConversationStore) -> Self {
+        Self(std::sync::Arc::new(store))
+    }
+}
+
+/// The application's conversation store: `resolve(ConversationStore::class)`.
+pub async fn store() -> std::sync::Arc<dyn ConversationStore> {
+    match laravel::container::resolve::<ConversationStoreBinding>().await {
+        Ok(binding) => std::sync::Arc::clone(&binding.0),
+        Err(_) => std::sync::Arc::new(DatabaseConversationStore),
+    }
 }
 
 /// `ConversationTitleAgent`.
