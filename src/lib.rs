@@ -31,6 +31,7 @@ pub mod stored_files;
 pub mod stores;
 pub mod stream;
 mod testing;
+pub mod tool_choice;
 pub mod tools;
 pub mod untrusted_url;
 mod vercel;
@@ -50,6 +51,7 @@ pub use crate::stored_files::Files;
 pub use crate::stores::{Store, Stores};
 pub use crate::stream::{StreamEvent, StreamEventKind, StreamableAgentResponse, StreamedAgentResponse};
 pub use crate::testing::{AiState, FakeResponse};
+pub use crate::tool_choice::ToolChoice;
 pub use crate::tools::{Request, Tool, Tools};
 
 #[doc(hidden)]

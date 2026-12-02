@@ -53,6 +53,8 @@ pub struct PendingStep {
     pub timeout: u64,
     /// The invocation's ID.
     pub invocation_id: String,
+    /// Whether and which tool the model must call.
+    pub tool_choice: Option<crate::tool_choice::ToolChoice>,
     pub(crate) temperature: Option<f64>,
     pub(crate) top_p: Option<f64>,
     pub(crate) strict: bool,
@@ -103,6 +105,13 @@ impl PendingStep {
     #[must_use]
     pub fn without_tools(mut self, names: &[&str]) -> Self {
         self.tools.tools.retain(|tool| !names.contains(&tool.name().as_str()));
+        self
+    }
+
+    /// `withToolChoice()`.
+    #[must_use]
+    pub fn with_tool_choice(mut self, tool_choice: Option<crate::tool_choice::ToolChoice>) -> Self {
+        self.tool_choice = tool_choice;
         self
     }
 
@@ -261,8 +270,11 @@ impl PendingStep {
                 top_p: self.top_p,
                 provider_options: self.provider_options,
                 strict: self.strict,
+                tool_choice: self.tool_choice,
             },
             timeout: self.timeout,
+            continuation_token: None,
+            is_final_step: self.is_final_step,
         }
     }
 
@@ -289,6 +301,7 @@ impl PendingStep {
             usage,
             timeout: request.timeout,
             invocation_id: invocation_id.to_owned(),
+            tool_choice: request.options.tool_choice.clone(),
             temperature: request.options.temperature,
             top_p: request.options.top_p,
             strict: request.options.strict,

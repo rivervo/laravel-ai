@@ -121,6 +121,25 @@ pub struct ToolInvoked {
     pub time: f64,
 }
 
+/// A tool's handler failed: `ToolFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct ToolFailed {
+    /// The agent invocation's ID.
+    pub invocation_id: String,
+    /// The tool invocation's ID.
+    pub tool_invocation_id: String,
+    /// The agent's type name.
+    pub agent: String,
+    /// The tool's name.
+    pub tool: String,
+    /// The arguments.
+    pub arguments: Map<String, Value>,
+    /// The error's message.
+    pub error: String,
+    /// How long it ran, in milliseconds.
+    pub time: f64,
+}
+
 /// What embeddings were requested for: `Laravel\Ai\Prompts\EmbeddingsPrompt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmbeddingsPrompt {
@@ -607,6 +626,69 @@ pub struct ClassificationFailed {
     pub prompt: crate::classification::ClassificationPrompt,
     /// The error's message.
     pub error: String,
+}
+
+/// A generation step is about to be sent: `StartingStep`.
+#[derive(Debug, Clone, Event)]
+pub struct StartingStep {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The step's number, from 0.
+    pub step_number: u32,
+    /// The agent's type name.
+    pub agent: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Whether it's the last step the agent may take.
+    pub is_final_step: bool,
+    /// The messages sent.
+    pub messages: Vec<crate::messages::Message>,
+}
+
+/// A generation step completed: `StepCompleted`.
+#[derive(Debug, Clone, Event)]
+pub struct StepCompleted {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The step's number.
+    pub step_number: u32,
+    /// The agent's type name.
+    pub agent: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Whether it was the last step the agent may take.
+    pub is_final_step: bool,
+    /// The provider's answer.
+    pub response: crate::middleware::StepResponse,
+    /// How long it took, in milliseconds.
+    pub time: f64,
+}
+
+/// A generation step failed: `StepFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct StepFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The step's number.
+    pub step_number: u32,
+    /// The agent's type name.
+    pub agent: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Whether it was the last step the agent may take.
+    pub is_final_step: bool,
+    /// The error's message.
+    pub error: String,
+    /// How long it took, in milliseconds.
+    pub time: f64,
+    /// The usage reported before it failed.
+    pub usage: Option<crate::data::TextUsage>,
 }
 
 /// Dispatches inside an application; outside one there are no listeners.

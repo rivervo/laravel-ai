@@ -18,7 +18,12 @@ fn create() -> Application {
 #[laravel::test(app = create)]
 async fn elevenlabs_speaks_and_transcribes(_app: Application) -> laravel::Result<()> {
     let http = client::fake()
-        .with("api.elevenlabs.io/v1/text-to-speech/*", client::response().body(b"mp3".to_vec()).header("Content-Type", "audio/mpeg"))
+        .with(
+            "api.elevenlabs.io/v1/text-to-speech/*",
+            client::response()
+                .body(b"mp3".to_vec())
+                .header("Content-Type", "audio/mpeg"),
+        )
         .with(
             "api.elevenlabs.io/v1/speech-to-text*",
             json!({
@@ -35,8 +40,15 @@ async fn elevenlabs_speaks_and_transcribes(_app: Application) -> laravel::Result
     let mut options = Map::new();
     options.insert("output_format".into(), json!("mp3_44100_128"));
     options.insert("voice_settings".into(), json!({ "stability": 0.5 }));
-    let audio = Audio::of("Hello")?.male().with_provider_options(options).provider("eleven").await?;
-    let transcription = Transcription::from_base64("SUQz", Some("audio/mpeg")).diarize(true).provider("eleven").await?;
+    let audio = Audio::of("Hello")?
+        .male()
+        .with_provider_options(options)
+        .provider("eleven")
+        .await?;
+    let transcription = Transcription::from_base64("SUQz", Some("audio/mpeg"))
+        .diarize(true)
+        .provider("eleven")
+        .await?;
 
     assert_eq!(audio.content(), b"mp3");
     assert_eq!(transcription.segments.len(), 2);
@@ -48,7 +60,9 @@ async fn elevenlabs_speaks_and_transcribes(_app: Application) -> laravel::Result
             && request.data() == json!({ "voice_settings": { "stability": 0.5 }, "model_id": "eleven_multilingual_v2", "text": "Hello" })
     });
     http.assert_sent(|request| {
-        request.url().ends_with("/speech-to-text") && request.data() == json!({ "model_id": "scribe_v2", "diarize": "true" }) && request.has_file("file", "file")
+        request.url().ends_with("/speech-to-text")
+            && request.data() == json!({ "model_id": "scribe_v2", "diarize": "true" })
+            && request.has_file("file", "file")
     });
     Ok(())
 }

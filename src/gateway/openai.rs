@@ -18,7 +18,12 @@ fn base_url(provider: &Provider) -> String {
         .url
         .clone()
         .unwrap_or_else(|| {
-            if provider.driver() == "xai" { "https://api.x.ai/v1" } else { "https://api.openai.com/v1" }.to_owned()
+            if provider.driver() == "xai" {
+                "https://api.x.ai/v1"
+            } else {
+                "https://api.openai.com/v1"
+            }
+            .to_owned()
         })
         .trim_end_matches('/')
         .to_owned()
@@ -30,7 +35,9 @@ fn xai_attachment(file: &crate::files::File) -> Value {
     let data_url = |mime: &str| format!("data:{mime};base64,{}", file.base64().unwrap_or_default());
     match (&file.kind, &file.source) {
         (FileKind::Image, FileSource::Remote { url }) => json!({ "type": "input_image", "image_url": url }),
-        (FileKind::Image, _) => json!({ "type": "input_image", "image_url": data_url(file.mime.as_deref().unwrap_or("image/png")) }),
+        (FileKind::Image, _) => {
+            json!({ "type": "input_image", "image_url": data_url(file.mime.as_deref().unwrap_or("image/png")) })
+        }
         (_, FileSource::Provider { id }) => {
             let mut part = json!({ "type": "input_file", "file_id": id });
             if let Some(name) = &file.name {
@@ -71,7 +78,10 @@ fn xai_assistant(content: &str, tool_calls: &[ToolCall], input: &mut Vec<Value>)
         {
             seen.push(reasoning);
             input.push(json!({ "type": "reasoning", "id": reasoning, "summary": call.reasoning_summary.clone().unwrap_or_else(|| json!([])) }));
-            for same in tool_calls.iter().filter(|other| other.reasoning_id.as_deref() == Some(reasoning)) {
+            for same in tool_calls
+                .iter()
+                .filter(|other| other.reasoning_id.as_deref() == Some(reasoning))
+            {
                 input.push(call_item(same));
             }
         }
@@ -206,10 +216,67 @@ pub(crate) fn result_text(result: &Value) -> String {
 }
 
 /// The request body: `buildTextRequestBody` with `mergeSharedResponsesRequestOptions`.
+/// `isStateless()`: `store` is configured as false.
+fn is_stateless(provider: &Provider) -> bool {
+    match provider.config().get("store") {
+        Some(Value::Bool(store)) => !store,
+        Some(Value::String(store)) => matches!(store.to_lowercase().as_str(), "false" | "0" | "off" | "no" | ""),
+        Some(Value::Number(store)) => store.as_i64() == Some(0),
+        _ => false,
+    }
+}
+
+/// `isReasoningModel()`.
+fn is_reasoning_model(model: &str) -> bool {
+    (model.starts_with("gpt-5") && !model.starts_with("gpt-5-chat"))
+        || model.starts_with("gpt-6")
+        || model.starts_with("o4-mini")
+        || model.starts_with("o3")
+        || model.starts_with("o1")
+}
+
+/// `mapToolChoice()`.
+fn tool_choice(choice: Option<&crate::tool_choice::ToolChoice>) -> Value {
+    match choice {
+        None => json!("auto"),
+        Some(choice) => match choice.tool_name() {
+            Some(name) if choice.mode() == "tool" => json!({ "type": "function", "name": name }),
+            _ => json!(choice.mode()),
+        },
+    }
+}
+
+/// `extractToolResultsInput()`: the last message's tool results, for a continuation.
+fn tool_results_input(request: &StepRequest) -> Vec<Value> {
+    match request.messages.last() {
+        Some(Message::ToolResult { tool_results }) => tool_results
+            .iter()
+            .map(|result| {
+                json!({
+                    "type": "function_call_output",
+                    "call_id": result.result_id,
+                    "output": result.text(),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn body(request: &StepRequest) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
-    body.insert("input".into(), Value::Array(input(request)));
+    let xai = request.provider.driver() == "xai";
+    // `buildStepBody()`: a continuation sends only the tool results after the previous response.
+    match request.continuation_token.as_deref().filter(|token| !token.is_empty()) {
+        Some(token) if xai || !is_stateless(&request.provider) => {
+            body.insert("previous_response_id".into(), json!(token));
+            body.insert("input".into(), Value::Array(tool_results_input(request)));
+        }
+        _ => {
+            body.insert("input".into(), Value::Array(input(request)));
+        }
+    }
 
     let tools: Vec<Value> = tool_definitions(&request.tools)
         .into_iter()
@@ -218,7 +285,9 @@ fn body(request: &StepRequest) -> Value {
                 // `AzureOpenAiGateway::mapTool()`: no strict flag, parameters only with a schema.
                 let mut definition = json!({ "type": "function", "name": tool.name, "description": tool.description });
                 if tool.description.is_empty() {
-                    definition.as_object_mut().map(|definition| definition.remove("description"));
+                    definition
+                        .as_object_mut()
+                        .map(|definition| definition.remove("description"));
                 }
                 if let Some(schema) = tool.schema {
                     definition["parameters"] = json!({
@@ -253,7 +322,7 @@ fn body(request: &StepRequest) -> Value {
         .chain(crate::provider_tools::definitions(&request.provider, &request.tools).unwrap_or_default())
         .collect();
     if !tools.is_empty() {
-        body.insert("tool_choice".into(), json!("auto"));
+        body.insert("tool_choice".into(), tool_choice(request.options.tool_choice.as_ref()));
         body.insert("tools".into(), Value::Array(tools));
     }
 
@@ -282,12 +351,33 @@ fn body(request: &StepRequest) -> Value {
         body.insert("top_p".into(), json!(top_p));
     }
     if let Some(options) = &request.options.provider_options {
+        let mut options = options.clone();
+        // A `text` option is merged into the schema format rather than replacing it.
+        if !xai
+            && let (Some(Value::Object(text)), Some(Value::Object(given))) =
+                (body.get("text").cloned(), options.get("text").cloned())
+        {
+            let mut merged = text;
+            merged.extend(given);
+            options.insert("text".into(), Value::Object(merged));
+        }
         for (key, value) in options {
-            body.insert(key.clone(), value.clone());
+            body.insert(key, value);
         }
     }
-    if request.provider.config().get("store").and_then(Value::as_bool) == Some(false) {
+    if !xai && is_stateless(&request.provider) {
         body.insert("store".into(), json!(false));
+    }
+    if !xai && is_reasoning_model(body["model"].as_str().unwrap_or_default()) {
+        let mut include: Vec<Value> = body
+            .get("include")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !include.contains(&json!("reasoning.encrypted_content")) {
+            include.push(json!("reasoning.encrypted_content"));
+        }
+        body.insert("include".into(), Value::Array(include));
     }
 
     Value::Object(body)
@@ -302,7 +392,13 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
             .json(&body)
     })
     .await
-    .map_err(|error| if request.provider.driver() == "xai" { xai_error(error, request.provider.name()) } else { error })?;
+    .map_err(|error| {
+        if request.provider.driver() == "xai" {
+            xai_error(error, request.provider.name())
+        } else {
+            error
+        }
+    })?;
     let data = json_body(&response)?;
     Ok(parse(&data, request))
 }
@@ -579,6 +675,7 @@ fn parse(data: &Value, request: &StepRequest) -> StepResponse {
         ),
         structured,
         replay_blocks: output,
+        continuation_token: data["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
         ..StepResponse::default()
     }
 }
@@ -728,7 +825,9 @@ pub(crate) async fn generate_image(
                 .map(|images| {
                     images
                         .iter()
-                        .map(|image| GeneratedImage::new(image["b64_json"].as_str().unwrap_or_default(), Some("image/jpeg")))
+                        .map(|image| {
+                            GeneratedImage::new(image["b64_json"].as_str().unwrap_or_default(), Some("image/jpeg"))
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -750,7 +849,8 @@ pub(crate) async fn generate_image(
         .into());
     }
     // Azure always asks for low moderation and never for a response format.
-    let gpt_image = provider.driver() == "azure" || model.starts_with("gpt-image") || model.starts_with("chatgpt-image");
+    let gpt_image =
+        provider.driver() == "azure" || model.starts_with("gpt-image") || model.starts_with("chatgpt-image");
     // `defaultImageOptions()`.
     let size = prompt.size.as_deref().map(|size| match size {
         "1:1" => "1024x1024",
@@ -1023,7 +1123,11 @@ pub(crate) fn xai_error(error: laravel::Error, provider: &str) -> laravel::Error
         && let Some(body) = message.strip_prefix("HTTP request returned status code 400: ")
         && serde_json::from_str::<Value>(body.trim_end_matches(" (truncated...)"))
             .ok()
-            .and_then(|body| body["error"].as_str().map(|error| error.starts_with("Incorrect API key")))
+            .and_then(|body| {
+                body["error"]
+                    .as_str()
+                    .map(|error| error.starts_with("Incorrect API key"))
+            })
             .unwrap_or_else(|| body.contains("\"error\":\"Incorrect API key"))
     {
         return crate::error::AiError::InvalidApiKey {

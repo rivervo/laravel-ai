@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 12] = [
+const TEXT_DRIVERS: [&str; 13] = [
     "openai",
     "anthropic",
     "gemini",
@@ -207,6 +207,7 @@ const TEXT_DRIVERS: [&str; 12] = [
     "mistral",
     "ollama",
     "openrouter",
+    "bedrock",
 ];
 
 impl Provider {
@@ -242,11 +243,14 @@ impl Provider {
     /// The default image model: `defaultImageModel()`.
     pub fn default_image_model(&self) -> String {
         if self.driver() == "azure" {
-            return self.model_option("image_deployment").unwrap_or_else(|| "gpt-image-2.5-flare".to_owned());
+            return self
+                .model_option("image_deployment")
+                .unwrap_or_else(|| "gpt-image-2.5-flare".to_owned());
         }
         self.model_option("models.image.default").unwrap_or_else(|| {
             match self.driver() {
                 "xai" => "grok-imagine-image-2.0",
+                "bedrock" => "amazon.nova-canvas-v1:0",
                 "openrouter" => "google/gemini-3.1-flash-image",
                 "gemini" => "gemini-3.1-flash-image",
                 _ => "gpt-image-2.5-flare",
@@ -319,11 +323,14 @@ impl Provider {
     /// The model agents use by default: `models.text.default`, or the driver's default.
     pub fn default_text_model(&self) -> String {
         if self.driver() == "azure" {
-            return self.model_option("deployment").unwrap_or_else(|| "gpt-6.2-sol".to_owned());
+            return self
+                .model_option("deployment")
+                .unwrap_or_else(|| "gpt-6.2-sol".to_owned());
         }
         self.model_option("models.text.default").unwrap_or_else(|| {
             match self.driver() {
                 "cohere" => "command-a-03-2025",
+                "bedrock" => "global.anthropic.claude-sonnet-5-5",
                 "deepseek" => "deepseek-flash",
                 "groq" => "openai/gpt-oss-120b",
                 "mistral" => "mistral-large-4-0",
@@ -342,7 +349,9 @@ impl Provider {
     /// The cheapest model: `models.text.cheapest`, or the driver's cheapest.
     pub fn cheapest_text_model(&self) -> String {
         if self.driver() == "azure" {
-            return self.model_option("deployment").unwrap_or_else(|| "gpt-6-luna".to_owned());
+            return self
+                .model_option("deployment")
+                .unwrap_or_else(|| "gpt-6-luna".to_owned());
         }
         self.model_option("models.text.cheapest").unwrap_or_else(|| {
             if self.driver() == "openai-compatible" {
@@ -350,6 +359,7 @@ impl Provider {
             }
             match self.driver() {
                 "cohere" => "command-r7b-12-2024",
+                "bedrock" => "global.anthropic.claude-haiku-5-5",
                 "deepseek" => "deepseek-flash",
                 "groq" => "openai/gpt-oss-20b",
                 "mistral" => "mistral-small-2603",
@@ -367,7 +377,9 @@ impl Provider {
     /// The smartest model: `models.text.smartest`, or the driver's smartest.
     pub fn smartest_text_model(&self) -> String {
         if self.driver() == "azure" {
-            return self.model_option("deployment").unwrap_or_else(|| "gpt-6.2-astra".to_owned());
+            return self
+                .model_option("deployment")
+                .unwrap_or_else(|| "gpt-6.2-astra".to_owned());
         }
         self.model_option("models.text.smartest").unwrap_or_else(|| {
             if self.driver() == "openai-compatible" {
@@ -375,6 +387,7 @@ impl Provider {
             }
             match self.driver() {
                 "cohere" => "command-a-plus-05-2026",
+                "bedrock" => "global.anthropic.claude-opus-5-5",
                 "deepseek" => "deepseek-v4-pro",
                 "groq" => "openai/gpt-oss-120b",
                 "mistral" => "mistral-large-4-0",
@@ -392,11 +405,14 @@ impl Provider {
     /// The embeddings model: `models.embeddings.default`, or the driver's default.
     pub fn default_embeddings_model(&self) -> String {
         if self.driver() == "azure" {
-            return self.model_option("embedding_deployment").unwrap_or_else(|| "text-embedding-3-small".to_owned());
+            return self
+                .model_option("embedding_deployment")
+                .unwrap_or_else(|| "text-embedding-3-small".to_owned());
         }
         self.model_option("models.embeddings.default").unwrap_or_else(|| {
             match self.driver() {
                 "cohere" => "embed-v4.0",
+                "bedrock" => "amazon.titan-embed-text-v2:0",
                 "mistral" => "mistral-embed-2312",
                 "ollama" => "nomic-embed-text",
                 "openrouter" => "google/gemini-embedding-001",
@@ -419,6 +435,7 @@ impl Provider {
             .unwrap_or(match self.driver() {
                 "openai-compatible" | "ollama" => 0,
                 "jina" => 2048,
+                "bedrock" => 1024,
                 "mistral" => 1024,
                 "voyageai" => 1024,
                 "gemini" => 3072,

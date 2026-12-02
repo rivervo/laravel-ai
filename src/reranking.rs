@@ -407,6 +407,7 @@ fn default_reranking_model(provider: &Provider) -> String {
                 "jina" => "jina-reranker-v3.5",
                 "voyageai" => "rerank-3",
                 "openrouter" => "cohere/rerank-4-pro",
+                "bedrock" => "cohere.rerank-v3-5:0",
                 _ => "rerank-v4.0-pro",
             }
             .to_owned()
@@ -528,6 +529,9 @@ async fn gateway_rerank(
     prompt: &RerankingPrompt,
     headers: Vec<(String, String)>,
 ) -> laravel::Result<RerankingResponse> {
+    if provider.driver() == "bedrock" {
+        return crate::gateway::bedrock::rerank(provider, prompt, &headers).await;
+    }
     let (base, limit_key, path) = match provider.driver() {
         "cohere" => ("https://api.cohere.com/v2", "top_n", "/rerank"),
         "jina" => ("https://api.jina.ai/v1", "top_n", "/rerank"),

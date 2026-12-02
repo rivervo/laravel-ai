@@ -3,7 +3,10 @@
 use serde_json::{Map, Value, json};
 
 use super::chat::Flavor;
-use super::{DEFAULT_ERROR_HANDLING, StepRequest, StepResponse, client, decode_structured_output, json_body, send, tool_definitions};
+use super::{
+    DEFAULT_ERROR_HANDLING, StepRequest, StepResponse, client, decode_structured_output, json_body, send,
+    tool_definitions,
+};
 use crate::data::{FinishReason, Meta, TextUsage, ToolCall};
 use crate::lab::Provider;
 use crate::schema::ObjectSchema;
@@ -18,9 +21,18 @@ const COHERE: Flavor = Flavor {
 };
 
 fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
-    let url = provider.config().url.clone().unwrap_or_else(|| "https://api.cohere.com/v2".to_owned());
+    let url = provider
+        .config()
+        .url
+        .clone()
+        .unwrap_or_else(|| "https://api.cohere.com/v2".to_owned());
     let key = provider.config().key.clone().unwrap_or_default();
-    client(provider, url.trim_end_matches('/'), vec![("Authorization".into(), format!("Bearer {key}"))], timeout)
+    client(
+        provider,
+        url.trim_end_matches('/'),
+        vec![("Authorization".into(), format!("Bearer {key}"))],
+        timeout,
+    )
 }
 
 /// `ComposesSchemaInstructions::composeInstructions()`.
@@ -36,7 +48,11 @@ pub(crate) fn compose_instructions(instructions: &str, schema: Option<&crate::sc
     let instruction = format!(
         "You MUST respond EXCLUSIVELY with a JSON object that strictly adheres to the following schema. Do NOT explain or add other content. Validate your response against this schema:\n{schema_json}"
     );
-    if instructions.trim().is_empty() { instruction } else { format!("{instructions}\n\n{instruction}") }
+    if instructions.trim().is_empty() {
+        instruction
+    } else {
+        format!("{instructions}\n\n{instruction}")
+    }
 }
 
 /// `BuildsTextRequests::buildTextRequestBody()`.
@@ -44,7 +60,9 @@ fn body(request: &StepRequest) -> laravel::Result<Map<String, Value>> {
     if let Some(tool) = request.tools.provider_tools.first() {
         let class = format!("{tool:?}");
         let class = class.split('(').next().unwrap_or_default().to_owned();
-        return Err(crate::error::AiError::Unsupported(format!("Cohere does not support [{class}] provider tools.")).into());
+        return Err(
+            crate::error::AiError::Unsupported(format!("Cohere does not support [{class}] provider tools.")).into(),
+        );
     }
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
@@ -76,13 +94,19 @@ fn body(request: &StepRequest) -> laravel::Result<Map<String, Value>> {
     if inline_schema {
         chat_request.instructions = compose_instructions(&request.instructions, request.schema.as_ref());
     }
-    body.insert("messages".into(), Value::Array(super::chat::messages(&chat_request, &COHERE)?));
+    body.insert(
+        "messages".into(),
+        Value::Array(super::chat::messages(&chat_request, &COHERE)?),
+    );
     if let Some(properties) = request.schema.as_ref().filter(|_| !inline_schema) {
         let mut schema = ObjectSchema::new(properties.clone()).to_schema();
         if let Some(schema) = schema.as_object_mut() {
             schema.remove("name");
         }
-        body.insert("response_format".into(), json!({ "type": "json_object", "json_schema": schema }));
+        body.insert(
+            "response_format".into(),
+            json!({ "type": "json_object", "json_schema": schema }),
+        );
     }
     if let Some(max_tokens) = request.options.max_tokens {
         body.insert("max_tokens".into(), json!(max_tokens));
@@ -129,7 +153,9 @@ fn arguments(text: &str) -> Map<String, Value> {
 pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result<StepResponse> {
     let body = Value::Object(body(request)?);
     let response = send(request.provider.name(), &DEFAULT_ERROR_HANDLING, || {
-        self::request(&request.provider, request.timeout).post("/chat").json(&body)
+        self::request(&request.provider, request.timeout)
+            .post("/chat")
+            .json(&body)
     })
     .await?;
     let data = json_body(&response)?;
@@ -141,7 +167,11 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
         )));
     }
     let blocks = message["content"].as_array().cloned().unwrap_or_default();
-    let text: String = blocks.iter().filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str()).collect();
+    let text: String = blocks
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
     let reasoning: Vec<&str> = blocks
         .iter()
         .filter(|block| block["type"] == "thinking")
@@ -173,6 +203,7 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
         meta: Meta::new(request.provider.name(), &request.model),
         replay_blocks: Vec::new(),
         reasoning: reasoning.join("\n\n"),
+        continuation_token: None,
     })
 }
 
@@ -305,6 +336,7 @@ pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super:
             meta: Meta::new(&provider, &request.model),
             replay_blocks: Vec::new(),
             reasoning: String::new(),
+            continuation_token: None,
         }));
     })
 }

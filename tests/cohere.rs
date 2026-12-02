@@ -90,7 +90,10 @@ async fn cohere_streams(_app: Application) -> laravel::Result<()> {
     .iter()
     .map(|data| format!("data: {data}\n\n"))
     .collect::<String>();
-    let _http = client::fake().with("api.cohere.com/v2/chat", client::response().body(sse).header("Content-Type", "text/event-stream"));
+    let _http = client::fake().with(
+        "api.cohere.com/v2/chat",
+        client::response().body(sse).header("Content-Type", "text/event-stream"),
+    );
 
     let mut stream = Command.stream("Hi")?;
     let mut text = String::new();

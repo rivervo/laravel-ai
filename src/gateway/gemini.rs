@@ -162,6 +162,16 @@ fn body(request: &StepRequest) -> Value {
     }
 
     let mut generation = Map::new();
+    // `toolChoiceConfig()`.
+    if let Some(choice) = &request.options.tool_choice {
+        let value = match choice.mode() {
+            "none" => json!("none"),
+            "required" => json!("any"),
+            "tool" => json!({ "allowed_tools": { "mode": "any", "tools": [choice.tool_name()] } }),
+            _ => json!("auto"),
+        };
+        generation.insert("tool_choice".into(), value);
+    }
     if let Some(max_tokens) = request.options.max_tokens {
         generation.insert("max_output_tokens".into(), json!(max_tokens));
     }
@@ -492,6 +502,7 @@ fn parse(data: &Value, request: &StepRequest) -> StepResponse {
         structured,
         replay_blocks: steps,
         reasoning,
+        continuation_token: None,
     }
 }
 

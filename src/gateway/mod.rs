@@ -1,6 +1,9 @@
 //! The gateways that talk to each provider's HTTP API.
 
 pub(crate) mod anthropic;
+pub(crate) mod bedrock;
+pub(crate) mod bedrock_auth;
+pub(crate) mod bedrock_eventstream;
 pub(crate) mod chat;
 pub(crate) mod cohere;
 pub(crate) mod completions;
@@ -34,6 +37,7 @@ pub(crate) struct TextGenerationOptions {
     pub top_p: Option<f64>,
     pub provider_options: Option<Map<String, Value>>,
     pub strict: bool,
+    pub tool_choice: Option<crate::tool_choice::ToolChoice>,
 }
 
 /// What a gateway sends for one step.
@@ -47,10 +51,18 @@ pub(crate) struct StepRequest {
     pub schema: Option<Properties>,
     pub options: TextGenerationOptions,
     pub timeout: u64,
+    /// The previous response to continue from: `StepContext::continuationToken`.
+    pub continuation_token: Option<String>,
+    /// Whether it's the last step the agent may take: `StepContext::$isFinalStep`.
+    pub is_final_step: bool,
 }
 
 /// Inlines the attachments' content as the provider's gateway reads it.
 pub(crate) async fn inline_attachments(messages: &mut [Message], driver: &str) -> laravel::Result<()> {
+    // Bedrock's gateway reads each file's content as it maps it, as PHP's does.
+    if driver == "bedrock" {
+        return Ok(());
+    }
     // These gateways read each file's content as they map it, as PHP's do.
     if matches!(driver, "deepseek" | "groq" | "mistral" | "ollama" | "openrouter") {
         return Ok(());
@@ -102,6 +114,8 @@ pub struct StepResponse {
     pub replay_blocks: Vec<Value>,
     /// The reasoning text.
     pub reasoning: String,
+    /// The ID the next step may continue from: `continuationToken`.
+    pub continuation_token: Option<String>,
 }
 
 /// What a streamed step produces: its events, then its response, or `None` when the provider
@@ -121,6 +135,10 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
     match request.provider.driver() {
         "openai" | "azure" | "xai" => return openai::stream_step(request, invocation_id),
         "cohere" => return cohere::stream_step(request, invocation_id),
+        "bedrock" => {
+            let is_final_step = request.is_final_step;
+            return bedrock::stream_step(request, invocation_id, is_final_step);
+        }
         "anthropic" => return anthropic::stream_step(request, invocation_id),
         "gemini" => return gemini::stream_step(request, invocation_id),
         "deepseek" => return deepseek::stream_step(request, invocation_id),
@@ -221,6 +239,7 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
     match request.provider.driver() {
         "openai" | "azure" | "xai" => openai::generate_text_step(request).await,
         "cohere" => cohere::generate_text_step(request).await,
+        "bedrock" => bedrock::generate_text_step(request, request.is_final_step).await,
         "anthropic" => anthropic::generate_text_step(request).await,
         "gemini" => gemini::generate_text_step(request).await,
         "deepseek" => deepseek::generate_text_step(request).await,
@@ -274,8 +293,15 @@ pub(crate) async fn generate_embeddings(
                 .await
         }
         "cohere" => embedding_providers::cohere(provider, model, inputs, timeout, provider_options, headers).await,
-        "jina" => embedding_providers::jina(provider, model, inputs, dimensions, timeout, provider_options, headers).await,
-        "voyageai" => embedding_providers::voyage(provider, model, inputs, dimensions, timeout, provider_options, headers).await,
+        "bedrock" => {
+            bedrock::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options, headers).await
+        }
+        "jina" => {
+            embedding_providers::jina(provider, model, inputs, dimensions, timeout, provider_options, headers).await
+        }
+        "voyageai" => {
+            embedding_providers::voyage(provider, model, inputs, dimensions, timeout, provider_options, headers).await
+        }
         _ => Err(unsupported(provider, "embedding generation").into()),
     }
 }

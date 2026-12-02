@@ -27,6 +27,11 @@ pub enum AiError {
     #[error("AI provider [{0}] is overloaded.")]
     ProviderOverloaded(String),
 
+    /// Bedrock's service is overloaded or a model isn't ready: `ProviderOverloadedException`,
+    /// with the message `BedrockException` gives it.
+    #[error("AI provider [{0}] is overloaded or unavailable.")]
+    ProviderUnavailable(String),
+
     /// The provider couldn't be reached: `ProviderConnectionException`.
     #[error("Could not connect to AI provider [{0}].")]
     ProviderConnection(String),
@@ -63,6 +68,7 @@ impl AiError {
             self,
             Self::RateLimited(_)
                 | Self::ProviderOverloaded(_)
+                | Self::ProviderUnavailable(_)
                 | Self::ProviderConnection(_)
                 | Self::InsufficientCredits(_)
         )

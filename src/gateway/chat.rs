@@ -344,6 +344,7 @@ pub(crate) fn parse(data: &Value, provider: &Provider, structured: bool) -> Step
         },
         reasoning,
         text,
+        continuation_token: None,
     }
 }
 
@@ -518,6 +519,7 @@ pub(crate) fn stream_step(request: StepRequest, invocation_id: String, flavor: &
             meta: Meta::new(&provider, &model),
             replay_blocks: if reasoning.is_empty() { Vec::new() } else { vec![json!({ "type": "reasoning", reasoning_field: reasoning })] },
             reasoning: String::new(),
+            continuation_token: None,
         }));
     })
 }

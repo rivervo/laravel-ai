@@ -138,10 +138,38 @@ pub trait Agent: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The nucleus sampling: the `#[TopP]` attribute or `topP()`.
+    fn top_p(&self) -> Option<f64> {
+        None
+    }
+
+    /// Whether and which tool the model must call: `toolChoice()` or the `#[ToolChoice]`
+    /// attribute. It applies to the first step; a forced call isn't forced again.
+    fn tool_choice(&self) -> Option<crate::tool_choice::ToolChoice> {
+        None
+    }
+
+    /// Options merged into every request to the provider with this driver:
+    /// `HasProviderOptions::providerOptions()`.
+    fn provider_options(&self, _driver: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::new()
+    }
+
+    /// Whether the structured output schema is strict: the `#[Strict]` attribute.
+    fn strict(&self) -> bool {
+        false
+    }
+
     /// The step budget: the `#[MaxSteps]` attribute. By default 1.5 × the number of tools, at
     /// most 25, or 5 without tools.
     fn max_steps(&self) -> Option<u32> {
         None
+    }
+
+    /// Whether a call to a tool the agent doesn't have is answered with the available tools'
+    /// names instead of failing the run, with one more step to recover: `#[RepairToolCalls]`.
+    fn repair_tool_calls(&self) -> bool {
+        false
     }
 
     /// The token limit: the `#[MaxTokens]` attribute.
@@ -509,6 +537,26 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
 }
 
 /// The model of a provider when the agent names none: `getDefaultModelFor()`.
+/// `TextGenerationOptions::forAgent()->forStep($step)`.
+fn step_options<A: Agent>(agent: &A, provider: &Provider, step_number: u32) -> TextGenerationOptions {
+    let options = agent.provider_options(provider.driver());
+    let tool_choice = agent
+        .tool_choice()
+        .filter(|choice| step_number == 0 || !choice.forces_a_call());
+    TextGenerationOptions {
+        max_tokens: agent.max_tokens(),
+        temperature: agent.temperature(),
+        top_p: agent.top_p(),
+        provider_options: (!options.is_empty()).then_some(options),
+        strict: agent.strict(),
+        tool_choice,
+    }
+}
+
+fn elapsed_ms(started: std::time::Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
 fn default_model<A: Agent>(agent: &A, provider: &Provider) -> String {
     if agent.use_smartest_model() {
         provider.smartest_text_model()
@@ -600,11 +648,12 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     let max_steps = agent.max_steps().map_or_else(
         || {
             let count = u32::try_from(crate::provider_tools::budget(&tools)).unwrap_or(u32::MAX);
-            if count > 0 {
+            let derived = if count > 0 {
                 ((f64::from(count) * 1.5).round() as u32).min(DEFAULT_MAX_STEPS)
             } else {
                 5
-            }
+            };
+            derived + u32::from(agent.repair_tool_calls())
         },
         |steps| steps.max(1),
     );
@@ -646,6 +695,8 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     gateway::inline_attachments(&mut messages, provider.driver()).await?;
 
     let step_middleware = agent.middleware();
+    let mut continuation: Option<String> = None;
+    let mut previous: Option<(String, String)> = None;
     for step_number in 0..max_steps {
         let request = StepRequest {
             provider: provider.clone(),
@@ -654,13 +705,12 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
             messages: messages.clone(),
             tools: tools.clone(),
             schema: schema.clone(),
-            options: TextGenerationOptions {
-                max_tokens: agent.max_tokens(),
-                temperature: agent.temperature(),
-                ..TextGenerationOptions::default()
-            },
+            options: step_options(agent, &provider, step_number),
             timeout,
+            continuation_token: None,
+            is_final_step: step_number + 1 >= max_steps,
         };
+        let is_final_step = step_number + 1 >= max_steps;
         // `runStep()`: the agent's middleware around the step.
         let pending_step = crate::middleware::PendingStep::from_request(
             &request,
@@ -672,17 +722,83 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         );
         let prepared: std::sync::Mutex<Option<crate::middleware::PendingStep>> = std::sync::Mutex::new(None);
         let step_provider = provider.clone();
+        let started: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let history = messages.clone();
         let run = |step: crate::middleware::PendingStep| -> futures_util::future::BoxFuture<'_, laravel::Result<crate::middleware::StepResult>> {
             *prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step.clone());
-            let request = step.into_request(step_provider.clone());
-            Box::pin(async move { gateway::generate_text_step(&request).await.map(crate::middleware::StepResult::from) })
+            // `stepContextFor()`: a continuation replays only unchanged history, model and instructions.
+            let unchanged = step.messages == history
+                && previous.as_ref().is_some_and(|(model, instructions)| *model == step.model && *instructions == step.instructions);
+            let messages_sent = step.messages.clone();
+            let step_model = step.model.clone();
+            let mut request = step.into_request(step_provider.clone());
+            request.continuation_token = if unchanged { continuation.clone() } else { None };
+            let started = &started;
+            let agent_name = &agent_name;
+            let invocation_id = &invocation_id;
+            Box::pin(async move {
+                events::dispatch(crate::events::StartingStep {
+                    invocation_id: invocation_id.clone(),
+                    step_number,
+                    agent: agent_name.clone(),
+                    provider: request.provider.name().to_owned(),
+                    model: step_model,
+                    is_final_step,
+                    messages: messages_sent,
+                })
+                .await?;
+                *started.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+                gateway::generate_text_step(&request).await.map(crate::middleware::StepResult::from)
+            })
         };
         let outcome = crate::middleware::run_step(pending_step, &step_middleware, &run).await;
-        let step_tools = prepared
+        let attempted = started.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let prepared_step = prepared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map_or_else(|| tools.clone(), |step| step.tools);
+            .clone();
+        let step_model = prepared_step
+            .as_ref()
+            .map_or_else(|| model.clone(), |step| step.model.clone());
+        if let Some(started) = attempted {
+            match &outcome {
+                Ok(crate::middleware::StepResult::Response(response)) => {
+                    events::dispatch(crate::events::StepCompleted {
+                        invocation_id: invocation_id.clone(),
+                        step_number,
+                        agent: agent_name.clone(),
+                        provider: provider.name().to_owned(),
+                        model: step_model.clone(),
+                        is_final_step,
+                        response: (**response).clone(),
+                        time: elapsed_ms(started),
+                    })
+                    .await?;
+                }
+                Err(error) => {
+                    events::dispatch(crate::events::StepFailed {
+                        invocation_id: invocation_id.clone(),
+                        step_number,
+                        agent: agent_name.clone(),
+                        provider: provider.name().to_owned(),
+                        model: step_model.clone(),
+                        is_final_step,
+                        error: error.to_string(),
+                        time: elapsed_ms(started),
+                        usage: None,
+                    })
+                    .await?;
+                }
+                _ => {}
+            }
+        }
+        if let Some(step) = &prepared_step {
+            previous = Some((step.model.clone(), step.instructions.clone()));
+        }
+        if let Ok(crate::middleware::StepResult::Response(response)) = &outcome {
+            continuation = response.continuation_token.clone();
+        }
+        let step_tools = prepared_step.map_or_else(|| tools.clone(), |step| step.tools);
         let response = match outcome {
             Ok(crate::middleware::StepResult::Response(response)) => *response,
             Ok(_) => break,
@@ -708,8 +824,13 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         usage = usage.add(&response.usage);
 
         let wants_tools = response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
+        let run = ToolRun {
+            is_final_step,
+            repair: agent.repair_tool_calls(),
+        };
         let mut results = Vec::new();
         if wants_tools {
+            unknown_tool(&step_tools, &response.tool_calls, run)?;
             for call in &response.tool_calls {
                 // `resolveToolCalls()`: a call whose tool asks for approval waits for the user.
                 if let Some(tool) = step_tools.find(&call.name)
@@ -724,7 +845,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
                     });
                     continue;
                 }
-                results.push(invoke_tool(&step_tools, call, &invocation_id, &agent_name).await?);
+                results.push(invoke_tool(&step_tools, call, &invocation_id, &agent_name, run).await?);
             }
         }
 
@@ -739,18 +860,21 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
             replay_blocks: response.replay_blocks.clone(),
         });
 
-        let done = !wants_tools || step_number + 1 >= max_steps || !pending_approvals.is_empty();
         messages.push(Message::Assistant {
             content: response.text.clone(),
             tool_calls: response.tool_calls.clone(),
             replay_blocks: response.replay_blocks.clone(),
             replay_blocks_provider: Some(provider.driver().to_owned()),
         });
+        let done =
+            !pending_approvals.is_empty() || (results.is_empty() && response.finish_reason != FinishReason::Continue);
+        if !results.is_empty() {
+            messages.push(Message::ToolResult { tool_results: results });
+        }
         last = response;
         if done {
             break;
         }
-        messages.push(Message::ToolResult { tool_results: results });
     }
 
     let mut response = AgentResponse {
@@ -867,14 +991,20 @@ async fn resolve_approvals(
                 if let Decision::Edit(arguments) = decision {
                     call.arguments = arguments;
                 }
-                let mut result = invoke_tool(tools, &call, invocation_id, agent_name).await?;
-                if result.failed {
-                    result.result = Value::String(format!(
-                        "The tool call failed: {}",
-                        result.result.as_str().unwrap_or_default()
-                    ));
-                }
-                results.push(result);
+                let tool = tool.expect("checked above");
+                let (result, failed) = match execute_tool(&tool, &call, invocation_id, agent_name).await? {
+                    Ok(text) => (text, false),
+                    Err(error) => (format!("The tool call failed: {error}"), true),
+                };
+                results.push(ToolResult {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    result: Value::String(result),
+                    result_id: call.result_id.clone(),
+                    denied: false,
+                    failed,
+                });
             }
         }
     }
@@ -1048,11 +1178,12 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let max_steps = agent.max_steps().map_or_else(
         || {
             let count = u32::try_from(crate::provider_tools::budget(&tools)).unwrap_or(u32::MAX);
-            if count > 0 {
+            let derived = if count > 0 {
                 ((f64::from(count) * 1.5).round() as u32).min(DEFAULT_MAX_STEPS)
             } else {
                 5
-            }
+            };
+            derived + u32::from(agent.repair_tool_calls())
         },
         |steps| steps.max(1),
     );
@@ -1064,13 +1195,13 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         messages: Vec::new(),
         tools: tools.clone(),
         schema: None,
-        options: TextGenerationOptions {
-            max_tokens: agent.max_tokens(),
-            temperature: agent.temperature(),
-            ..TextGenerationOptions::default()
-        },
+        options: step_options(agent, &provider, 0),
         timeout,
+        continuation_token: None,
+        is_final_step: false,
     };
+    let later_options = step_options(agent, &provider, 1);
+    let repair_tool_calls = agent.repair_tool_calls();
 
     let id = invocation_id.clone();
     let stream_meta = meta.clone();
@@ -1120,22 +1251,46 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         }
         gateway::inline_attachments(&mut messages, base.provider.driver()).await?;
 
+        let mut continuation: Option<String> = None;
+        let mut previous: Option<(String, String)> = None;
         for step_number in 0..max_steps {
             let is_final_step = step_number + 1 >= max_steps;
             let mut request = base.clone();
             request.messages = messages.clone();
+            if step_number > 0 {
+                request.options = later_options.clone();
+            }
             // `runStep()`: the agent's middleware around the step, before it streams.
             let pending_step = crate::middleware::PendingStep::from_request(&request, step_number, max_steps, &steps, usage, &id);
             let run = |step: crate::middleware::PendingStep| -> futures_util::future::BoxFuture<'_, laravel::Result<crate::middleware::StepResult>> {
                 Box::pin(async move { Ok(crate::middleware::StepResult::Proceed(Box::new(step))) })
             };
             let outcome = crate::middleware::run_step(pending_step, &step_middleware, &run).await?;
+            let mut attempted: Option<(std::time::Instant, String)> = None;
             let (mut step_stream, mut response, step_tools): (gateway::StepStream, Option<Option<gateway::StepResponse>>, Tools) = match outcome {
                 crate::middleware::StepResult::Stop => break,
                 crate::middleware::StepResult::Response(answer) => (Box::pin(futures_util::stream::empty()), Some(Some(*answer)), tools.clone()),
                 crate::middleware::StepResult::Proceed(step) => {
                     let step_tools = step.tools.clone();
-                    (gateway::generate_stream_step(step.into_request(base.provider.clone()), id.clone()), None, step_tools)
+                    let unchanged = step.messages == messages
+                        && previous.as_ref().is_some_and(|(model, instructions)| *model == step.model && *instructions == step.instructions);
+                    previous = Some((step.model.clone(), step.instructions.clone()));
+                    let step_model = step.model.clone();
+                    let messages_sent = step.messages.clone();
+                    let mut step_request = step.into_request(base.provider.clone());
+                    step_request.continuation_token = if unchanged { continuation.clone() } else { None };
+                    events::dispatch(crate::events::StartingStep {
+                        invocation_id: id.clone(),
+                        step_number,
+                        agent: agent_name.clone(),
+                        provider: base.provider.name().to_owned(),
+                        model: step_model.clone(),
+                        is_final_step,
+                        messages: messages_sent,
+                    })
+                    .await?;
+                    attempted = Some((std::time::Instant::now(), step_model));
+                    (gateway::generate_stream_step(step_request, id.clone()), None, step_tools)
                 }
             };
             let mut last_error: Option<StreamEvent> = None;
@@ -1143,7 +1298,28 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
             let mut reasoning = String::new();
 
             while let Some(item) = futures_util::StreamExt::next(&mut step_stream).await {
-                match item? {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(error) => {
+                        if let Some((started, model)) = attempted.take() {
+                            events::dispatch(crate::events::StepFailed {
+                                invocation_id: id.clone(),
+                                step_number,
+                                agent: agent_name.clone(),
+                                provider: base.provider.name().to_owned(),
+                                model,
+                                is_final_step,
+                                error: error.to_string(),
+                                time: elapsed_ms(started),
+                                usage: None,
+                            })
+                            .await?;
+                        }
+                        Err(error)?;
+                        return;
+                    }
+                };
+                match item {
                     gateway::StepItem::Event(streamed) => {
                         match &streamed.kind {
                             StreamEventKind::Error { .. } => last_error = Some(streamed.clone()),
@@ -1171,6 +1347,20 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                     Some(StreamEventKind::Error { message, .. }) => message,
                     _ => "The provider ended the stream without a response.".to_owned(),
                 };
+                if let Some((started, model)) = attempted.take() {
+                    events::dispatch(crate::events::StepFailed {
+                        invocation_id: id.clone(),
+                        step_number,
+                        agent: agent_name.clone(),
+                        provider: base.provider.name().to_owned(),
+                        model,
+                        is_final_step,
+                        error: message.clone(),
+                        time: elapsed_ms(started),
+                        usage: None,
+                    })
+                    .await?;
+                }
                 if !steps.is_empty() {
                     let mut partial = StreamedAgentResponse::from_events(id.clone(), all.clone(), stream_meta.clone());
                     partial.steps = steps.clone();
@@ -1193,13 +1383,29 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
             if result.reasoning.is_empty() {
                 result.reasoning = reasoning;
             }
+            continuation = result.continuation_token.clone();
+            if let Some((started, model)) = attempted.take() {
+                events::dispatch(crate::events::StepCompleted {
+                    invocation_id: id.clone(),
+                    step_number,
+                    agent: agent_name.clone(),
+                    provider: base.provider.name().to_owned(),
+                    model,
+                    is_final_step,
+                    response: result.clone(),
+                    time: elapsed_ms(started),
+                })
+                .await?;
+            }
 
             usage = usage.add(&result.usage);
             final_reason = Some(result.finish_reason);
 
-            let wants_tools = result.finish_reason == FinishReason::ToolCalls && !result.tool_calls.is_empty() && !is_final_step;
+            let wants_tools = result.finish_reason == FinishReason::ToolCalls && !result.tool_calls.is_empty();
+            let run = ToolRun { is_final_step, repair: repair_tool_calls };
             let mut tool_results = Vec::new();
             if wants_tools {
+                unknown_tool(&step_tools, &result.tool_calls, run)?;
                 for call in &result.tool_calls {
                     if let Some(tool) = step_tools.find(&call.name)
                         && let Some(approval) = tool.needs_approval(&crate::tools::Request::for_call(call.arguments.clone(), &call.id))
@@ -1212,7 +1418,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                         });
                         continue;
                     }
-                    let tool_result = invoke_tool(&step_tools, call, &id, &agent_name).await?;
+                    let tool_result = invoke_tool(&step_tools, call, &id, &agent_name, run).await?;
                     let streamed = event(StreamEventKind::ToolResult {
                         successful: tool_result.successful(),
                         error: tool_result.error().map(str::to_owned),
@@ -1274,15 +1480,35 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     Ok(finish(StreamableAgentResponse::new(invocation_id, events, meta)))
 }
 
-/// Runs a tool the model called: `InvokesTools`. An unknown tool or a failing one becomes a
-/// failed result the model is told about.
+/// How a tool call resolves at this point of the run: `resolvedToolResult()`.
+#[derive(Clone, Copy)]
+struct ToolRun {
+    is_final_step: bool,
+    repair: bool,
+}
+
+/// `resolveToolCalls()`'s refusal: a call to a tool the agent doesn't have ends the run, unless
+/// it's the last step or the agent repairs tool calls.
+fn unknown_tool(tools: &Tools, calls: &[crate::data::ToolCall], run: ToolRun) -> laravel::Result<()> {
+    if run.is_final_step || run.repair {
+        return Ok(());
+    }
+    match calls.iter().find(|call| tools.find(&call.name).is_none()) {
+        Some(call) => Err(crate::error::AiError::NoSuchTool(call.name.clone()).into()),
+        None => Ok(()),
+    }
+}
+
+/// Runs a tool the model called: `resolvedToolResult()`. An unknown tool (when repairing) and
+/// any call on the last step become failed results; a failing handler becomes "The tool call
+/// failed: …", reported and dispatched as [`ToolFailed`](crate::events::ToolFailed).
 async fn invoke_tool(
     tools: &Tools,
     call: &crate::data::ToolCall,
     invocation_id: &str,
     agent: &str,
+    run: ToolRun,
 ) -> laravel::Result<ToolResult> {
-    let tool_invocation_id = laravel::str::uuid7().to_string();
     let mut result = ToolResult {
         id: call.id.clone(),
         name: call.name.clone(),
@@ -1293,43 +1519,101 @@ async fn invoke_tool(
         failed: false,
     };
 
-    let Some(tool) = tools.find(&call.name) else {
-        result.result = Value::String(crate::error::AiError::NoSuchTool(call.name.clone()).to_string());
+    let tool = tools.find(&call.name);
+    if tool.is_none() && run.repair {
+        let names = tools.names();
+        let names = if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        };
+        result.result = Value::String(format!(
+            "Tool '{}' does not exist. Available tools: {names}.",
+            call.name
+        ));
         result.failed = true;
         return Ok(result);
+    }
+    if run.is_final_step {
+        result.result =
+            Value::String("The agent reached its maximum number of steps without running this tool call.".into());
+        result.failed = true;
+        return Ok(result);
+    }
+    let Some(tool) = tool else {
+        return Err(crate::error::AiError::NoSuchTool(call.name.clone()).into());
     };
 
+    match execute_tool(&tool, call, invocation_id, agent).await? {
+        Ok(text) => result.result = Value::String(text),
+        Err(error) => {
+            result.result = Value::String(format!("The tool call failed: {error}"));
+            result.failed = true;
+            laravel::report(error);
+        }
+    }
+    Ok(result)
+}
+
+/// `executeTool()`: runs the handler between [`InvokingTool`] and [`ToolInvoked`], or
+/// [`ToolFailed`](crate::events::ToolFailed) when it fails. Invalid input goes back to the model
+/// as the result, so it can correct the arguments.
+async fn execute_tool(
+    tool: &std::sync::Arc<dyn crate::tools::DynTool>,
+    call: &crate::data::ToolCall,
+    invocation_id: &str,
+    agent: &str,
+) -> laravel::Result<Result<String, laravel::Error>> {
+    let (arguments, name) = (&call.arguments, &call.name);
+    let tool_invocation_id = laravel::str::uuid7().to_string();
     events::dispatch(InvokingTool {
         invocation_id: invocation_id.to_owned(),
         tool_invocation_id: tool_invocation_id.clone(),
         agent: agent.to_owned(),
-        tool: call.name.clone(),
-        arguments: call.arguments.clone(),
+        tool: name.to_owned(),
+        arguments: arguments.clone(),
     })
     .await?;
 
     let started = Instant::now();
-    let request = Request::new(call.arguments.clone());
-    match tool.handle(request).await {
-        Ok(text) => result.result = Value::String(text),
-        Err(error) => {
-            result.result = Value::String(error.to_string());
-            result.failed = true;
-        }
-    }
+    let text = match tool.handle(Request::for_call(arguments.clone(), &call.id)).await {
+        Ok(text) => text,
+        Err(error) => match error.downcast_ref::<laravel::validation::InvalidInput>() {
+            Some(invalid) => {
+                let messages: Vec<&str> = invalid.errors().values().flatten().map(String::as_str).collect();
+                if messages.is_empty() {
+                    error.to_string()
+                } else {
+                    messages.join(" ")
+                }
+            }
+            None => {
+                events::dispatch(crate::events::ToolFailed {
+                    invocation_id: invocation_id.to_owned(),
+                    tool_invocation_id,
+                    agent: agent.to_owned(),
+                    tool: name.to_owned(),
+                    arguments: arguments.clone(),
+                    error: error.to_string(),
+                    time: started.elapsed().as_secs_f64() * 1000.0,
+                })
+                .await?;
+                return Ok(Err(error));
+            }
+        },
+    };
 
     events::dispatch(ToolInvoked {
         invocation_id: invocation_id.to_owned(),
         tool_invocation_id,
         agent: agent.to_owned(),
-        tool: call.name.clone(),
-        arguments: call.arguments.clone(),
-        result: result.result.clone(),
+        tool: name.to_owned(),
+        arguments: arguments.clone(),
+        result: Value::String(text.clone()),
         time: started.elapsed().as_secs_f64() * 1000.0,
     })
     .await?;
-
-    Ok(result)
+    Ok(Ok(text))
 }
 
 /// The fake's answer, when the agent is faked: `FakeTextGateway`.

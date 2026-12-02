@@ -84,9 +84,18 @@ async fn azure_uses_the_deployment_and_api_key(_app: Application) -> laravel::Re
 #[laravel::test(app = create)]
 async fn azure_embeddings_images_and_files(_app: Application) -> laravel::Result<()> {
     let http = client::fake()
-        .with("rivervo.openai.azure.com/openai/v1/embeddings", json!({ "data": [{ "index": 0, "embedding": [0.1] }] }))
-        .with("rivervo.openai.azure.com/openai/v1/images/generations", json!({ "data": [{ "b64_json": "cG5n" }] }))
-        .with("rivervo.openai.azure.com/openai/v1/files", json!({ "id": "assistant-file" }));
+        .with(
+            "rivervo.openai.azure.com/openai/v1/embeddings",
+            json!({ "data": [{ "index": 0, "embedding": [0.1] }] }),
+        )
+        .with(
+            "rivervo.openai.azure.com/openai/v1/images/generations",
+            json!({ "data": [{ "b64_json": "cG5n" }] }),
+        )
+        .with(
+            "rivervo.openai.azure.com/openai/v1/files",
+            json!({ "id": "assistant-file" }),
+        );
 
     Embeddings::for_inputs(["hi"]).provider("azure").dimensions(1).await?;
     Image::of("A cat")?.provider("azure").model("dall-e-3").await?;
@@ -97,9 +106,13 @@ async fn azure_embeddings_images_and_files(_app: Application) -> laravel::Result
         .await
         .unwrap_err();
 
-    http.assert_sent(|request| request.url().ends_with("/embeddings") && request.data()["model"] == "text-embedding-3-small");
     http.assert_sent(|request| {
-        request.url().ends_with("/images/generations") && request.data()["moderation"] == "low" && request.data().get("response_format").is_none()
+        request.url().ends_with("/embeddings") && request.data()["model"] == "text-embedding-3-small"
+    });
+    http.assert_sent(|request| {
+        request.url().ends_with("/images/generations")
+            && request.data()["moderation"] == "low"
+            && request.data().get("response_format").is_none()
     });
     http.assert_sent(|request| request.url().ends_with("/files") && request.data()["purpose"] == "assistants");
     assert_eq!(editing.to_string(), "Azure OpenAI does not support image editing.");

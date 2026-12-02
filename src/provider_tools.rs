@@ -405,7 +405,10 @@ pub(crate) fn definitions(provider: &Provider, tools: &Tools) -> laravel::Result
             if let ProviderTool::FileSearch(search) = tool
                 && !search.filters.is_empty()
             {
-                return Err(AiError::InvalidArgument("Azure OpenAI does not support file search metadata filters.".into()).into());
+                return Err(AiError::InvalidArgument(
+                    "Azure OpenAI does not support file search metadata filters.".into(),
+                )
+                .into());
             }
             "openai"
         } else {
@@ -420,7 +423,9 @@ pub(crate) fn definitions(provider: &Provider, tools: &Tools) -> laravel::Result
             }
             ("xai", ProviderTool::FileSearch(search)) => {
                 if !search.filters.is_empty() {
-                    return Err(AiError::InvalidArgument("xAI does not support file search metadata filters.".into()).into());
+                    return Err(
+                        AiError::InvalidArgument("xAI does not support file search metadata filters.".into()).into(),
+                    );
                 }
                 let mut defaults = Map::new();
                 if !search.stores.is_empty() {

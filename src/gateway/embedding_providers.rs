@@ -14,7 +14,12 @@ use crate::lab::Provider;
 fn request(provider: &Provider, default_url: &str, timeout: u64) -> laravel::http::client::PendingRequest {
     let url = provider.config().url.clone().unwrap_or_else(|| default_url.to_owned());
     let key = provider.config().key.clone().unwrap_or_default();
-    client(provider, url.trim_end_matches('/'), vec![("Authorization".into(), format!("Bearer {key}"))], timeout)
+    client(
+        provider,
+        url.trim_end_matches('/'),
+        vec![("Authorization".into(), format!("Bearer {key}"))],
+        timeout,
+    )
 }
 
 fn texts(inputs: &[EmbeddingInput]) -> Vec<Value> {
@@ -30,12 +35,22 @@ fn texts(inputs: &[EmbeddingInput]) -> Vec<Value> {
 fn vectors(items: &[Value]) -> Vec<Vec<f64>> {
     items
         .iter()
-        .map(|item| item.as_array().map(|values| values.iter().filter_map(Value::as_f64).collect()).unwrap_or_default())
+        .map(|item| {
+            item.as_array()
+                .map(|values| values.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default()
+        })
         .collect()
 }
 
 fn plucked(data: &Value) -> Vec<Vec<f64>> {
-    let items: Vec<Value> = data["data"].as_array().cloned().unwrap_or_default().iter().map(|item| item["embedding"].clone()).collect();
+    let items: Vec<Value> = data["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|item| item["embedding"].clone())
+        .collect();
     vectors(&items)
 }
 
@@ -74,7 +89,15 @@ pub(crate) async fn cohere(
     body.extend(options.clone());
     body.insert("model".into(), json!(model));
     body.insert("texts".into(), Value::Array(texts(inputs)));
-    let data = post(provider, "https://api.cohere.com/v2", "/embed", timeout, Value::Object(body), headers).await?;
+    let data = post(
+        provider,
+        "https://api.cohere.com/v2",
+        "/embed",
+        timeout,
+        Value::Object(body),
+        headers,
+    )
+    .await?;
     // `parseCohereEmbeddings()`: a list of vectors, or an object keyed by type.
     let embeddings = match &data["embeddings"] {
         Value::Array(items) => vectors(items),
@@ -111,10 +134,21 @@ pub(crate) async fn jina(
     body.insert("task".into(), json!("retrieval.passage"));
     body.extend(options.clone());
     body.insert("model".into(), json!(model));
-    let input: Vec<Value> = inputs.iter().map(|input| json!({ "text": input.text().unwrap_or_default() })).collect();
+    let input: Vec<Value> = inputs
+        .iter()
+        .map(|input| json!({ "text": input.text().unwrap_or_default() }))
+        .collect();
     body.insert("input".into(), Value::Array(input));
     body.insert("dimensions".into(), json!(dimensions));
-    let data = post(provider, "https://api.jina.ai/v1", "/embeddings", timeout, Value::Object(body), headers).await?;
+    let data = post(
+        provider,
+        "https://api.jina.ai/v1",
+        "/embeddings",
+        timeout,
+        Value::Object(body),
+        headers,
+    )
+    .await?;
     Ok(EmbeddingsResponse {
         embeddings: plucked(&data),
         usage: Usage::new(data["usage"]["total_tokens"].as_u64().unwrap_or(0), 0),
@@ -146,7 +180,15 @@ pub(crate) async fn voyage(
     body.insert("model".into(), json!(model));
     body.insert("input".into(), Value::Array(texts(inputs)));
     body.insert("output_dimension".into(), json!(dimensions));
-    let data = post(provider, VOYAGE_URL, "/embeddings", timeout, Value::Object(body), headers).await?;
+    let data = post(
+        provider,
+        VOYAGE_URL,
+        "/embeddings",
+        timeout,
+        Value::Object(body),
+        headers,
+    )
+    .await?;
     Ok(EmbeddingsResponse {
         embeddings: plucked(&data),
         usage: Usage::new(data["usage"]["total_tokens"].as_u64().unwrap_or(0), 0),
@@ -195,11 +237,19 @@ async fn voyage_multimodal(
             EmbeddingInput::File(file) => match (&file.kind, &file.source) {
                 (FileKind::Image, FileSource::Remote { url }) => json!({ "type": "image_url", "image_url": url }),
                 (FileKind::Video, FileSource::Remote { url }) => json!({ "type": "video_url", "video_url": url }),
-                (FileKind::Image | FileKind::Video, FileSource::Base64 { .. } | FileSource::Local { .. } | FileSource::Stored { .. }) => {
+                (
+                    FileKind::Image | FileKind::Video,
+                    FileSource::Base64 { .. } | FileSource::Local { .. } | FileSource::Stored { .. },
+                ) => {
                     let bytes = file.content().await?;
                     let video = file.kind == FileKind::Video;
-                    let mime = file.mime_type(Some(&bytes)).unwrap_or_else(|| if video { "video/mp4" } else { "image/png" }.to_owned());
-                    let data = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+                    let mime = file
+                        .mime_type(Some(&bytes))
+                        .unwrap_or_else(|| if video { "video/mp4" } else { "image/png" }.to_owned());
+                    let data = format!(
+                        "data:{mime};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
                     if video {
                         json!({ "type": "video_base64", "video_base64": data })
                     } else {
@@ -207,7 +257,10 @@ async fn voyage_multimodal(
                     }
                 }
                 _ => {
-                    return Err(AiError::InvalidArgument("Unsupported Voyage AI multimodal embeddings input type [file]".into()).into());
+                    return Err(AiError::InvalidArgument(
+                        "Unsupported Voyage AI multimodal embeddings input type [file]".into(),
+                    )
+                    .into());
                 }
             },
         };
@@ -219,10 +272,24 @@ async fn voyage_multimodal(
     if model != "voyage-multimodal-3" {
         body.insert("output_dimension".into(), json!(dimensions));
     }
-    let data = post(provider, VOYAGE_URL, "/multimodalembeddings", timeout, Value::Object(body), headers).await?;
+    let data = post(
+        provider,
+        VOYAGE_URL,
+        "/multimodalembeddings",
+        timeout,
+        Value::Object(body),
+        headers,
+    )
+    .await?;
     Ok(EmbeddingsResponse {
         embeddings: plucked(&data),
-        usage: Usage::new(data["usage"]["total_tokens"].as_u64().or_else(|| data["total_tokens"].as_u64()).unwrap_or(0), 0),
+        usage: Usage::new(
+            data["usage"]["total_tokens"]
+                .as_u64()
+                .or_else(|| data["total_tokens"].as_u64())
+                .unwrap_or(0),
+            0,
+        ),
         meta: Meta::new(provider.name(), model),
     })
 }

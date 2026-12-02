@@ -627,7 +627,14 @@ async fn upload(provider: &Provider, file: &File) -> laravel::Result<StoredFileR
         }
         _ => {
             let mut options = Map::new();
-            options.insert("purpose".into(), json!(if provider.driver() == "azure" { "assistants" } else { "user_data" }));
+            options.insert(
+                "purpose".into(),
+                json!(if provider.driver() == "azure" {
+                    "assistants"
+                } else {
+                    "user_data"
+                }),
+            );
             for (key, value) in &file.provider_options {
                 options.insert(key.clone(), value.clone());
             }

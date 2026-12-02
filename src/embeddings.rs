@@ -809,7 +809,10 @@ fn validate_inputs(provider: &Provider, inputs: &[EmbeddingInput], model: &str) 
                     }
                 }
                 _ => {
-                    return Err(AiError::InvalidArgument("Provider [voyageai] only supports text, image, and video embeddings inputs.".into()).into());
+                    return Err(AiError::InvalidArgument(
+                        "Provider [voyageai] only supports text, image, and video embeddings inputs.".into(),
+                    )
+                    .into());
                 }
             }
         }

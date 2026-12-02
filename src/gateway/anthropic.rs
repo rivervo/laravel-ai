@@ -221,7 +221,7 @@ fn body(request: &StepRequest) -> Value {
             );
             if has_tools {
                 body.insert("tools".into(), Value::Array(tools));
-                body.insert("tool_choice".into(), json!({ "type": "auto" }));
+                body.insert("tool_choice".into(), resolve_tool_choice(false, has_tools, request));
             }
         } else {
             tools.push(json!({
@@ -233,17 +233,13 @@ fn body(request: &StepRequest) -> Value {
                     "required": schema.get("required").cloned().unwrap_or_else(|| json!([])),
                 },
             }));
-            let choice = if has_tools {
-                json!({ "type": "any" })
-            } else {
-                json!({ "type": "tool", "name": STRUCTURED_TOOL })
-            };
+            let choice = resolve_tool_choice(true, has_tools, request);
             body.insert("tools".into(), Value::Array(tools));
             body.insert("tool_choice".into(), choice);
         }
     } else if has_tools {
         body.insert("tools".into(), Value::Array(tools));
-        body.insert("tool_choice".into(), json!({ "type": "auto" }));
+        body.insert("tool_choice".into(), resolve_tool_choice(false, has_tools, request));
     }
 
     if supports_sampling(&request.model) {
@@ -263,6 +259,7 @@ fn body(request: &StepRequest) -> Value {
 
 /// Generates one step: `AnthropicGateway::generateTextStep`.
 pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result<StepResponse> {
+    validate(request)?;
     let body = body(request);
     let response = send(request.provider.name(), &DEFAULT_ERROR_HANDLING, || {
         self::request(&request.provider, request.timeout)
@@ -300,6 +297,7 @@ pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super:
     use crate::stream::{StreamEvent, StreamEventKind, event_id};
 
     async_stream::try_stream! {
+        validate(&request)?;
         let mut body = body(&request);
         body["stream"] = json!(true);
         let response = super::send_stream(request.provider.name(), &DEFAULT_ERROR_HANDLING, || {
@@ -682,6 +680,7 @@ fn parse(data: &Value, request: &StepRequest) -> StepResponse {
         structured,
         replay_blocks: content,
         reasoning,
+        continuation_token: None,
     }
 }
 
@@ -909,6 +908,54 @@ fn note(keyword: &str, value: &Value) -> Option<String> {
         "maxProperties" => format!("Must have at most {text} properties."),
         _ => return None,
     })
+}
+
+fn thinking(request: &StepRequest) -> bool {
+    request
+        .options
+        .provider_options
+        .as_ref()
+        .is_some_and(|options| options.contains_key("thinking"))
+}
+
+/// `resolveToolChoice()`.
+fn resolve_tool_choice(structured: bool, has_tools: bool, request: &StepRequest) -> Value {
+    if structured {
+        if thinking(request) {
+            return json!({ "type": "auto" });
+        }
+        return if has_tools {
+            json!({ "type": "any" })
+        } else {
+            json!({ "type": "tool", "name": STRUCTURED_TOOL })
+        };
+    }
+    match request.options.tool_choice.as_ref() {
+        None => json!({ "type": "auto" }),
+        Some(choice) => match choice.mode() {
+            "none" => json!({ "type": "none" }),
+            "required" => json!({ "type": "any" }),
+            "tool" => json!({ "type": "tool", "name": choice.tool_name() }),
+            _ => json!({ "type": "auto" }),
+        },
+    }
+}
+
+/// `resolveToolChoice()`'s refusal: Anthropic can't force a tool while thinking.
+pub(crate) fn validate(request: &StepRequest) -> laravel::Result<()> {
+    if thinking(request)
+        && request
+            .options
+            .tool_choice
+            .as_ref()
+            .is_some_and(crate::tool_choice::ToolChoice::forces_a_call)
+    {
+        return Err(crate::error::AiError::InvalidArgument(
+            "Anthropic cannot force tool use while extended thinking is enabled. Use ToolChoice::auto or ToolChoice::none, or disable thinking.".into(),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
