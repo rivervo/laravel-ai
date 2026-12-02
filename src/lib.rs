@@ -34,6 +34,7 @@ pub mod skills;
 pub mod stored_files;
 pub mod stores;
 pub mod stream;
+pub mod support;
 mod testing;
 pub mod tool_choice;
 pub mod tools;
