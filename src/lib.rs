@@ -18,6 +18,7 @@ mod gateway;
 mod lab;
 pub mod media;
 pub mod messages;
+pub mod middleware;
 mod provider;
 pub mod queued;
 pub mod reranking;

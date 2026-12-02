@@ -68,16 +68,25 @@ impl StepRequest {
     }
 }
 
-/// What a gateway got back for one step: `StepResponse`.
+/// What a provider answered for one step: `StepResponse`. Step middleware may return one of its
+/// own instead of calling the provider.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StepResponse {
+pub struct StepResponse {
+    /// The text.
     pub text: String,
+    /// The tool calls.
     pub tool_calls: Vec<ToolCall>,
+    /// Why the model stopped.
     pub finish_reason: FinishReason,
+    /// The usage.
     pub usage: TextUsage,
+    /// The provider and model.
     pub meta: Meta,
+    /// The structured output, for an agent with a schema.
     pub structured: Option<Map<String, Value>>,
+    /// Provider blocks replayed in the next request, such as reasoning signatures.
     pub replay_blocks: Vec<Value>,
+    /// The reasoning text.
     pub reasoning: String,
 }
 

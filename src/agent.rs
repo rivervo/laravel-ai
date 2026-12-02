@@ -117,6 +117,11 @@ pub trait Agent: Send + Sync + 'static {
         60
     }
 
+    /// Middleware around each generation step: `HasMiddleware::middleware()`.
+    fn middleware(&self) -> Vec<std::sync::Arc<dyn crate::middleware::StepMiddleware>> {
+        Vec::new()
+    }
+
     /// The step budget: the `#[MaxSteps]` attribute. By default 1.5 × the number of tools, at
     /// most 25, or 5 without tools.
     fn max_steps(&self) -> Option<u32> {
@@ -621,6 +626,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     }
     gateway::inline_attachments(&mut messages, provider.driver()).await?;
 
+    let step_middleware = agent.middleware();
     for step_number in 0..max_steps {
         let request = StepRequest {
             provider: provider.clone(),
@@ -636,8 +642,31 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
             },
             timeout,
         };
-        let response = match gateway::generate_text_step(&request).await {
-            Ok(response) => response,
+        // `runStep()`: the agent's middleware around the step.
+        let pending_step = crate::middleware::PendingStep::from_request(
+            &request,
+            step_number,
+            max_steps,
+            &steps,
+            usage,
+            &invocation_id,
+        );
+        let prepared: std::sync::Mutex<Option<crate::middleware::PendingStep>> = std::sync::Mutex::new(None);
+        let step_provider = provider.clone();
+        let run = |step: crate::middleware::PendingStep| -> futures_util::future::BoxFuture<'_, laravel::Result<crate::middleware::StepResult>> {
+            *prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step.clone());
+            let request = step.into_request(step_provider.clone());
+            Box::pin(async move { gateway::generate_text_step(&request).await.map(crate::middleware::StepResult::from) })
+        };
+        let outcome = crate::middleware::run_step(pending_step, &step_middleware, &run).await;
+        let step_tools = prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map_or_else(|| tools.clone(), |step| step.tools);
+        let response = match outcome {
+            Ok(crate::middleware::StepResult::Response(response)) => *response,
+            Ok(_) => break,
             Err(error) => {
                 // `rememberFailedTurn()`: a turn that completed steps is kept, failed.
                 if !steps.is_empty() || resuming {
@@ -664,7 +693,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         if wants_tools {
             for call in &response.tool_calls {
                 // `resolveToolCalls()`: a call whose tool asks for approval waits for the user.
-                if let Some(tool) = tools.find(&call.name)
+                if let Some(tool) = step_tools.find(&call.name)
                     && let Some(approval) =
                         tool.needs_approval(&crate::tools::Request::for_call(call.arguments.clone(), &call.id))
                 {
@@ -676,7 +705,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
                     });
                     continue;
                 }
-                results.push(invoke_tool(&tools, call, &invocation_id, &agent_name).await?);
+                results.push(invoke_tool(&step_tools, call, &invocation_id, &agent_name).await?);
             }
         }
 
@@ -1023,6 +1052,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
 
     let id = invocation_id.clone();
     let stream_meta = meta.clone();
+    let step_middleware = agent.middleware();
     let decisions = pending.decisions.clone();
     let attachments = pending.attachments.clone();
     let events = async_stream::try_stream! {
@@ -1072,8 +1102,20 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
             let is_final_step = step_number + 1 >= max_steps;
             let mut request = base.clone();
             request.messages = messages.clone();
-            let mut step_stream = gateway::generate_stream_step(request, id.clone());
-            let mut response: Option<Option<gateway::StepResponse>> = None;
+            // `runStep()`: the agent's middleware around the step, before it streams.
+            let pending_step = crate::middleware::PendingStep::from_request(&request, step_number, max_steps, &steps, usage, &id);
+            let run = |step: crate::middleware::PendingStep| -> futures_util::future::BoxFuture<'_, laravel::Result<crate::middleware::StepResult>> {
+                Box::pin(async move { Ok(crate::middleware::StepResult::Proceed(Box::new(step))) })
+            };
+            let outcome = crate::middleware::run_step(pending_step, &step_middleware, &run).await?;
+            let (mut step_stream, mut response, step_tools): (gateway::StepStream, Option<Option<gateway::StepResponse>>, Tools) = match outcome {
+                crate::middleware::StepResult::Stop => break,
+                crate::middleware::StepResult::Response(answer) => (Box::pin(futures_util::stream::empty()), Some(Some(*answer)), tools.clone()),
+                crate::middleware::StepResult::Proceed(step) => {
+                    let step_tools = step.tools.clone();
+                    (gateway::generate_stream_step(step.into_request(base.provider.clone()), id.clone()), None, step_tools)
+                }
+            };
             let mut last_error: Option<StreamEvent> = None;
             let mut unfinished: Vec<(String, String, String)> = Vec::new();
             let mut reasoning = String::new();
@@ -1137,7 +1179,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
             let mut tool_results = Vec::new();
             if wants_tools {
                 for call in &result.tool_calls {
-                    if let Some(tool) = tools.find(&call.name)
+                    if let Some(tool) = step_tools.find(&call.name)
                         && let Some(approval) = tool.needs_approval(&crate::tools::Request::for_call(call.arguments.clone(), &call.id))
                     {
                         pending_approvals.push(crate::approvals::PendingApproval {
@@ -1148,7 +1190,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                         });
                         continue;
                     }
-                    let tool_result = invoke_tool(&tools, call, &id, &agent_name).await?;
+                    let tool_result = invoke_tool(&step_tools, call, &id, &agent_name).await?;
                     let streamed = event(StreamEventKind::ToolResult {
                         successful: tool_result.successful(),
                         error: tool_result.error().map(str::to_owned),
