@@ -482,6 +482,49 @@ pub struct StoreDeleted {
     pub store_id: String,
 }
 
+/// Documents are about to be reranked: `Reranking`.
+#[derive(Debug, Clone, Event)]
+pub struct Reranking {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: crate::reranking::RerankingPrompt,
+}
+
+/// Documents were reranked: `Reranked`.
+#[derive(Debug, Clone, Event)]
+pub struct Reranked {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: crate::reranking::RerankingPrompt,
+    /// The response.
+    pub response: crate::reranking::RerankingResponse,
+}
+
+/// Reranking failed: `RerankingFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct RerankingFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: crate::reranking::RerankingPrompt,
+    /// The error's message.
+    pub error: String,
+}
+
 /// Dispatches inside an application; outside one there are no listeners.
 pub(crate) async fn dispatch<E: Send + Sync + 'static>(event: E) -> laravel::Result<()> {
     if laravel::context::Context::current().is_none() {

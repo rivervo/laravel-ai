@@ -51,7 +51,7 @@ impl std::fmt::Debug for PerProvider {
 }
 
 impl PerProvider {
-    fn resolve(&self, provider: &Provider) -> Map<String, Value> {
+    pub(crate) fn resolve(&self, provider: &Provider) -> Map<String, Value> {
         match self {
             Self::None => Map::new(),
             Self::Fixed(map) => map.clone(),
@@ -80,7 +80,7 @@ impl<F: Fn(&Provider) -> Map<String, Value> + Send + Sync + 'static> From<F> for
     }
 }
 
-fn headers_of(map: &Map<String, Value>) -> Vec<(String, String)> {
+pub(crate) fn headers_of(map: &Map<String, Value>) -> Vec<(String, String)> {
     map.iter()
         .map(|(name, value)| {
             (
@@ -402,7 +402,7 @@ macro_rules! assertions {
 
 /// Runs a generation on each provider in turn, the next after a failoverable error, which
 /// dispatches `ProviderFailedOver`, and fails with the last error: PHP's `generate()` loop.
-async fn with_failover<T, F, Fut>(providers: Providers, default: String, run: F) -> laravel::Result<T>
+pub(crate) async fn with_failover<T, F, Fut>(providers: Providers, default: String, run: F) -> laravel::Result<T>
 where
     F: Fn(Provider, Option<String>) -> Fut,
     Fut: Future<Output = Result<T, (laravel::Error, String)>>,
@@ -433,7 +433,7 @@ where
     Err(last.unwrap_or_else(|| AiError::Unsupported("No AI providers were given.".into()).into()))
 }
 
-fn unsupported(provider: &Provider, what: &str) -> laravel::Error {
+pub(crate) fn unsupported(provider: &Provider, what: &str) -> laravel::Error {
     AiError::Unsupported(format!(
         "Provider [{}] (driver [{}]) does not support {what} in this release of laravel-ai.",
         provider.name(),

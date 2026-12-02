@@ -58,6 +58,7 @@ pub(crate) struct State {
     pub media: crate::media::MediaFakes,
     pub files: crate::stored_files::FileFakes,
     pub stores: crate::stores::StoreFakes,
+    pub reranking: crate::reranking::RerankingFakes,
 }
 
 /// The fakes of one application. Cloning shares them.
