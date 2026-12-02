@@ -1,0 +1,24 @@
+//! The service provider: `AiServiceProvider`.
+
+use laravel::config::{Config, Env};
+use laravel::foundation::ServiceProvider;
+
+/// Registers the [`AiConfig`](crate::AiConfig) section, read from the environment like
+/// `config/ai.php`:
+///
+/// ```ignore
+/// use laravel_ai::AiServiceProvider;
+///
+/// Application::configure()
+///     .with_providers(|providers| {
+///         providers.add(AiServiceProvider);
+///     })
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AiServiceProvider;
+
+impl ServiceProvider for AiServiceProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+    }
+}

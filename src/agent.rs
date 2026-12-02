@@ -1,0 +1,554 @@
+//! Agents: `Laravel\Ai\Contracts\Agent` with `Promptable`, and the text generation loop.
+
+use std::any::{TypeId, type_name};
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use laravel::str::Str;
+use serde_json::Value;
+
+use crate::config;
+use crate::data::{FinishReason, Meta, Step, TextUsage, ToolResult};
+use crate::events::{self, AgentPrompt, AgentPrompted, InvokingTool, PromptingAgent, ToolInvoked};
+use crate::gateway::{self, StepRequest, TextGenerationOptions};
+use crate::lab::Provider;
+use crate::messages::Message;
+use crate::responses::AgentResponse;
+use crate::schema::{JsonSchema, Properties, fake_data};
+use crate::testing::{self, FakeResponse, Responses};
+use crate::tools::{Request, Tools, short_type_name};
+
+/// The default ceiling of the derived step budget: `TextGenerationLoop::DEFAULT_MAX_STEPS`.
+const DEFAULT_MAX_STEPS: u32 = 25;
+
+/// An agent: instructions, and optionally a conversation, tools and a structured output schema.
+///
+/// ```ignore
+/// use laravel_ai::{Agent, Tools};
+///
+/// struct SalesCoach;
+///
+/// impl Agent for SalesCoach {
+///     fn instructions(&self) -> String {
+///         "You are a sales coach, analyzing transcripts and providing feedback.".into()
+///     }
+///
+///     fn tools(&self, tools: &mut Tools) {
+///         tools.add(RetrievePreviousTranscripts);
+///     }
+/// }
+///
+/// let response = SalesCoach.prompt("Analyze this sales transcript...").await?;
+/// println!("{}", response.text);
+/// ```
+pub trait Agent: Send + Sync + 'static {
+    /// The system instructions: `instructions()`.
+    fn instructions(&self) -> String;
+
+    /// The conversation so far: `Conversational::messages()`.
+    fn messages(&self) -> Vec<Message> {
+        Vec::new()
+    }
+
+    /// The tools the agent may call: `HasTools::tools()`.
+    fn tools(&self, _tools: &mut Tools) {}
+
+    /// The structured output's properties, for a structured agent: `HasStructuredOutput::schema()`.
+    fn schema(&self, _schema: &JsonSchema) -> Option<Properties> {
+        None
+    }
+
+    /// The provider, or providers to fail over between: the `#[Provider]` attribute. `ai.default`
+    /// when `None`.
+    fn provider(&self) -> Option<String> {
+        None
+    }
+
+    /// The model: the `#[Model]` attribute. The provider's default when `None`.
+    fn model(&self) -> Option<String> {
+        None
+    }
+
+    /// The timeout in seconds: the `#[Timeout]` attribute. 60 by default.
+    fn timeout(&self) -> u64 {
+        60
+    }
+
+    /// The step budget: the `#[MaxSteps]` attribute. By default 1.5 × the number of tools, at
+    /// most 25, or 5 without tools.
+    fn max_steps(&self) -> Option<u32> {
+        None
+    }
+
+    /// The token limit: the `#[MaxTokens]` attribute.
+    fn max_tokens(&self) -> Option<u32> {
+        None
+    }
+
+    /// The temperature: the `#[Temperature]` attribute.
+    fn temperature(&self) -> Option<f64> {
+        None
+    }
+
+    /// Prompts the agent: `prompt($prompt)`. Await it, or set the provider, model or timeout
+    /// first.
+    fn prompt(&self, prompt: impl Into<String>) -> PendingPrompt<'_, Self>
+    where
+        Self: Sized,
+    {
+        PendingPrompt {
+            agent: self,
+            prompt: prompt.into(),
+            provider: None,
+            model: None,
+            timeout: None,
+        }
+    }
+
+    /// Fakes the agent for the running application: `Agent::fake($responses)`. Prompts get the
+    /// responses in order, then `Fake response for prompt: ...` (or fake structured data).
+    fn fake<R: Into<FakeResponse>>(responses: impl IntoIterator<Item = R>) -> AgentFake<Self>
+    where
+        Self: Sized,
+    {
+        let responses = responses.into_iter().map(Into::into).collect();
+        testing::state().with(|state| {
+            state.agents.insert(TypeId::of::<Self>(), Responses::List(responses, 0));
+            state.prompts.remove(&TypeId::of::<Self>());
+        });
+        AgentFake(std::marker::PhantomData)
+    }
+
+    /// Fakes the agent with a closure that answers each prompt: `Agent::fake(fn ($prompt) => ...)`.
+    fn fake_using<R: Into<FakeResponse>>(respond: impl Fn(&AgentPrompt) -> R + Send + Sync + 'static) -> AgentFake<Self>
+    where
+        Self: Sized,
+    {
+        testing::state().with(|state| {
+            state.agents.insert(
+                TypeId::of::<Self>(),
+                Responses::Closure(Arc::new(move |prompt| respond(prompt).into())),
+            );
+            state.prompts.remove(&TypeId::of::<Self>());
+        });
+        AgentFake(std::marker::PhantomData)
+    }
+}
+
+/// A prompt being prepared: what [`Agent::prompt`] returns. Await it to get the answer.
+#[must_use = "the agent is only prompted when awaited"]
+pub struct PendingPrompt<'a, A: Agent> {
+    agent: &'a A,
+    prompt: String,
+    provider: Option<String>,
+    model: Option<String>,
+    timeout: Option<u64>,
+}
+
+impl<A: Agent> PendingPrompt<'_, A> {
+    /// The provider: `prompt(provider: ...)`.
+    pub fn provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    /// The model: `prompt(model: ...)`.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// The timeout in seconds: `prompt(timeout: ...)`.
+    pub fn timeout(mut self, seconds: u64) -> Self {
+        self.timeout = Some(seconds);
+        self
+    }
+}
+
+impl<'a, A: Agent> IntoFuture for PendingPrompt<'a, A> {
+    type Output = laravel::Result<AgentResponse>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(run(self))
+    }
+}
+
+async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentResponse> {
+    let agent = pending.agent;
+    let config = config::current();
+    let name = pending
+        .provider
+        .or_else(|| agent.provider())
+        .unwrap_or_else(|| config.default.clone());
+    let provider = Provider::named(&config, &name);
+    let model = pending
+        .model
+        .or_else(|| agent.model())
+        .unwrap_or_else(|| provider.default_text_model());
+    let timeout = pending.timeout.unwrap_or_else(|| agent.timeout());
+    let invocation_id = laravel::str::uuid7().to_string();
+    let agent_name = type_name::<A>().to_owned();
+
+    let prompt = AgentPrompt {
+        agent: agent_name.clone(),
+        prompt: pending.prompt.clone(),
+        provider: provider.name().to_owned(),
+        model: model.clone(),
+        timeout,
+    };
+    let schema = agent.schema(&JsonSchema);
+
+    if let Some(response) = fake_response::<A>(&prompt, schema.as_ref(), &invocation_id) {
+        return Ok(response);
+    }
+
+    provider.ensure_text()?;
+    events::dispatch(PromptingAgent {
+        invocation_id: invocation_id.clone(),
+        prompt: prompt.clone(),
+    })
+    .await?;
+
+    let mut tools = Tools::new();
+    agent.tools(&mut tools);
+    let max_steps = agent.max_steps().map_or_else(
+        || {
+            let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
+            if count > 0 {
+                ((f64::from(count) * 1.5).round() as u32).min(DEFAULT_MAX_STEPS)
+            } else {
+                5
+            }
+        },
+        |steps| steps.max(1),
+    );
+
+    let mut messages = agent.messages();
+    messages.push(Message::user(pending.prompt));
+
+    let mut steps: Vec<Step> = Vec::new();
+    let mut usage = TextUsage::default();
+    let mut last = gateway::StepResponse::default();
+
+    for step_number in 0..max_steps {
+        let request = StepRequest {
+            provider: provider.clone(),
+            model: model.clone(),
+            instructions: agent.instructions(),
+            messages: messages.clone(),
+            tools: tools.clone(),
+            schema: schema.clone(),
+            options: TextGenerationOptions {
+                max_tokens: agent.max_tokens(),
+                temperature: agent.temperature(),
+                ..TextGenerationOptions::default()
+            },
+            timeout,
+        };
+        let response = gateway::generate_text_step(&request).await?;
+        usage = usage.add(&response.usage);
+
+        let wants_tools = response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
+        let mut results = Vec::new();
+        if wants_tools {
+            for call in &response.tool_calls {
+                results.push(invoke_tool(&tools, call, &invocation_id, &agent_name).await?);
+            }
+        }
+
+        steps.push(Step {
+            text: response.text.clone(),
+            tool_calls: response.tool_calls.clone(),
+            tool_results: results.clone(),
+            finish_reason: response.finish_reason,
+            usage: response.usage,
+            meta: response.meta.clone(),
+            reasoning: response.reasoning.clone(),
+            replay_blocks: response.replay_blocks.clone(),
+        });
+
+        let done = !wants_tools || step_number + 1 >= max_steps;
+        messages.push(Message::Assistant {
+            content: response.text.clone(),
+            tool_calls: response.tool_calls.clone(),
+            replay_blocks: response.replay_blocks.clone(),
+            replay_blocks_provider: Some(provider.driver().to_owned()),
+        });
+        last = response;
+        if done {
+            break;
+        }
+        messages.push(Message::ToolResult { tool_results: results });
+    }
+
+    let response = AgentResponse {
+        invocation_id: invocation_id.clone(),
+        text: last.text.clone(),
+        usage,
+        meta: last.meta.clone(),
+        steps,
+        structured: schema.as_ref().map(|_| last.structured.clone().unwrap_or_default()),
+    };
+    events::dispatch(AgentPrompted {
+        invocation_id,
+        prompt,
+        response: response.clone(),
+    })
+    .await?;
+    Ok(response)
+}
+
+/// Runs a tool the model called: `InvokesTools`. An unknown tool or a failing one becomes a
+/// failed result the model is told about.
+async fn invoke_tool(
+    tools: &Tools,
+    call: &crate::data::ToolCall,
+    invocation_id: &str,
+    agent: &str,
+) -> laravel::Result<ToolResult> {
+    let tool_invocation_id = laravel::str::uuid7().to_string();
+    let mut result = ToolResult {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.arguments.clone(),
+        result: Value::Null,
+        result_id: call.result_id.clone(),
+        denied: false,
+        failed: false,
+    };
+
+    let Some(tool) = tools.find(&call.name) else {
+        result.result = Value::String(crate::error::AiError::NoSuchTool(call.name.clone()).to_string());
+        result.failed = true;
+        return Ok(result);
+    };
+
+    events::dispatch(InvokingTool {
+        invocation_id: invocation_id.to_owned(),
+        tool_invocation_id: tool_invocation_id.clone(),
+        agent: agent.to_owned(),
+        tool: call.name.clone(),
+        arguments: call.arguments.clone(),
+    })
+    .await?;
+
+    let started = Instant::now();
+    let request = Request::new(call.arguments.clone());
+    match tool.handle(request).await {
+        Ok(text) => result.result = Value::String(text),
+        Err(error) => {
+            result.result = Value::String(error.to_string());
+            result.failed = true;
+        }
+    }
+
+    events::dispatch(ToolInvoked {
+        invocation_id: invocation_id.to_owned(),
+        tool_invocation_id,
+        agent: agent.to_owned(),
+        tool: call.name.clone(),
+        arguments: call.arguments.clone(),
+        result: result.result.clone(),
+        time: started.elapsed().as_secs_f64() * 1000.0,
+    })
+    .await?;
+
+    Ok(result)
+}
+
+/// The fake's answer, when the agent is faked: `FakeTextGateway`.
+fn fake_response<A: Agent>(
+    prompt: &AgentPrompt,
+    schema: Option<&Properties>,
+    invocation_id: &str,
+) -> Option<AgentResponse> {
+    laravel::context::Context::current()?;
+    let state = testing::state();
+    let answer = state.with(|state| {
+        let responses = state.agents.get_mut(&TypeId::of::<A>())?;
+        let answer = match responses {
+            Responses::List(list, index) => {
+                let answer = list.get(*index).cloned();
+                *index += 1;
+                answer
+            }
+            Responses::Closure(respond) => Some(respond(prompt)),
+        };
+        state.prompts.entry(TypeId::of::<A>()).or_default().push(prompt.clone());
+        Some(answer)
+    })?;
+
+    let answer = answer.unwrap_or_else(|| match schema {
+        None => FakeResponse::Text(format!("Fake response for prompt: {}", prompt.prompt.words(10))),
+        Some(properties) => {
+            let schema = crate::schema::ObjectSchema::new(properties.clone()).to_schema();
+            match fake_data(&schema) {
+                Value::Object(map) => FakeResponse::Structured(map),
+                _ => FakeResponse::Structured(serde_json::Map::new()),
+            }
+        }
+    });
+
+    let (text, structured) = match answer {
+        FakeResponse::Text(text) => (text, None),
+        FakeResponse::Structured(map) => (Value::Object(map.clone()).to_string(), Some(map)),
+    };
+    let meta = Meta::new(&prompt.provider, &prompt.model);
+    Some(AgentResponse {
+        invocation_id: invocation_id.to_owned(),
+        text: text.clone(),
+        usage: TextUsage::default(),
+        meta: meta.clone(),
+        steps: vec![Step {
+            text,
+            meta,
+            ..Step::default()
+        }],
+        structured: structured.or_else(|| schema.map(|_| serde_json::Map::new())),
+    })
+}
+
+/// The fake [`Agent::fake`] returns, with PHP's assertions.
+pub struct AgentFake<A: Agent>(std::marker::PhantomData<fn() -> A>);
+
+impl<A: Agent> AgentFake<A> {
+    fn prompts(&self) -> Vec<AgentPrompt> {
+        testing::state().with(|state| state.prompts.get(&TypeId::of::<A>()).cloned().unwrap_or_default())
+    }
+
+    /// Asserts the agent got a prompt matching `matches`: `assertPrompted`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it didn't.
+    #[track_caller]
+    pub fn assert_prompted(&self, matches: impl Fn(&AgentPrompt) -> bool) {
+        assert!(
+            self.prompts().iter().any(matches),
+            "An expected prompt was not received."
+        );
+    }
+
+    /// Asserts the agent got a prompt containing `text`: `assertPrompted('text')`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it didn't.
+    #[track_caller]
+    pub fn assert_prompted_with(&self, text: &str) {
+        self.assert_prompted(|prompt| prompt.contains(text));
+    }
+
+    /// Asserts the agent got `times` prompts: `assertPromptedTimes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it got another number.
+    #[track_caller]
+    pub fn assert_prompted_times(&self, times: usize) {
+        let count = self.prompts().len();
+        let plural = |count: usize| if count == 1 { "prompt" } else { "prompts" };
+        assert_eq!(
+            times,
+            count,
+            "Received {count} {} instead of {times} {}.",
+            plural(count),
+            plural(times)
+        );
+    }
+
+    /// Asserts the agent got no prompt matching `matches`: `assertNotPrompted`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it did.
+    #[track_caller]
+    pub fn assert_not_prompted(&self, matches: impl Fn(&AgentPrompt) -> bool) {
+        assert!(
+            !self.prompts().iter().any(matches),
+            "An unexpected prompt was received."
+        );
+    }
+
+    /// Asserts the agent got no prompts: `assertNeverPrompted`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it got one.
+    #[track_caller]
+    pub fn assert_never_prompted(&self) {
+        assert!(self.prompts().is_empty(), "An unexpected prompt was received.");
+    }
+}
+
+impl<A: Agent> Drop for AgentFake<A> {
+    fn drop(&mut self) {
+        if laravel::context::Context::current().is_some() {
+            testing::state().with(|state| {
+                state.agents.remove(&TypeId::of::<A>());
+            });
+        }
+    }
+}
+
+/// An agent made on the spot: `AnonymousAgent`, which PHP's `agent()` helper returns.
+///
+/// ```ignore
+/// let response = laravel_ai::agent("You are an expert at software development.")
+///     .prompt("Tell me about Laravel")
+///     .await?;
+/// ```
+#[derive(Clone, Default)]
+pub struct AnonymousAgent {
+    instructions: String,
+    messages: Vec<Message>,
+    tools: Tools,
+}
+
+impl AnonymousAgent {
+    /// The conversation so far: `agent(messages: ...)`.
+    #[must_use]
+    pub fn messages(mut self, messages: Vec<Message>) -> Self {
+        self.messages = messages;
+        self
+    }
+
+    /// The tools: `agent(tools: ...)`.
+    #[must_use]
+    pub fn tools(mut self, tools: Tools) -> Self {
+        self.tools = tools;
+        self
+    }
+}
+
+impl Agent for AnonymousAgent {
+    fn instructions(&self) -> String {
+        self.instructions.clone()
+    }
+
+    fn messages(&self) -> Vec<Message> {
+        self.messages.clone()
+    }
+
+    fn tools(&self, tools: &mut Tools) {
+        tools.extend(&self.tools);
+    }
+}
+
+/// An agent with these instructions: PHP's `agent()` helper.
+#[must_use]
+pub fn agent(instructions: impl Into<String>) -> AnonymousAgent {
+    AnonymousAgent {
+        instructions: instructions.into(),
+        ..AnonymousAgent::default()
+    }
+}
+
+/// The short name of an agent type, as PHP's class base name.
+#[must_use]
+pub fn agent_name<A: Agent>() -> &'static str {
+    short_type_name(type_name::<A>())
+}
