@@ -9,6 +9,7 @@ pub(crate) mod elevenlabs;
 pub(crate) mod embedding_providers;
 pub(crate) mod gemini;
 pub(crate) mod groq;
+pub(crate) mod mistral;
 pub(crate) mod openai;
 
 use std::time::Duration;
@@ -49,7 +50,7 @@ pub(crate) struct StepRequest {
 /// Inlines the attachments' content as the provider's gateway reads it.
 pub(crate) async fn inline_attachments(messages: &mut [Message], driver: &str) -> laravel::Result<()> {
     // These gateways read each file's content as they map it, as PHP's do.
-    if matches!(driver, "deepseek" | "groq") {
+    if matches!(driver, "deepseek" | "groq" | "mistral") {
         return Ok(());
     }
     {
@@ -122,6 +123,7 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
         "gemini" => return gemini::stream_step(request, invocation_id),
         "deepseek" => return deepseek::stream_step(request, invocation_id),
         "groq" => return groq::stream_step(request, invocation_id),
+        "mistral" => return mistral::stream_step(request, invocation_id),
         driver => {
             if let Some(flavor) = chat::flavor(driver) {
                 return chat::stream_step(request, invocation_id, flavor);
@@ -219,6 +221,7 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
         "gemini" => gemini::generate_text_step(request).await,
         "deepseek" => deepseek::generate_text_step(request).await,
         "groq" => groq::generate_text_step(request).await,
+        "mistral" => mistral::generate_text_step(request).await,
         driver if chat::flavor(driver).is_some() => {
             chat::generate_text_step(request, chat::flavor(driver).unwrap_or(&chat::OPENAI_COMPATIBLE)).await
         }
@@ -256,6 +259,7 @@ pub(crate) async fn generate_embeddings(
             )
             .await
         }
+        "mistral" => mistral::generate_embeddings(provider, model, inputs, timeout, provider_options, headers).await,
         "cohere" => embedding_providers::cohere(provider, model, inputs, timeout, provider_options, headers).await,
         "jina" => embedding_providers::jina(provider, model, inputs, dimensions, timeout, provider_options, headers).await,
         "voyageai" => embedding_providers::voyage(provider, model, inputs, dimensions, timeout, provider_options, headers).await,

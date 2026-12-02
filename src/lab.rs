@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 9] = [
+const TEXT_DRIVERS: [&str; 10] = [
     "openai",
     "anthropic",
     "gemini",
@@ -204,6 +204,7 @@ const TEXT_DRIVERS: [&str; 9] = [
     "cohere",
     "deepseek",
     "groq",
+    "mistral",
 ];
 
 impl Provider {
@@ -256,6 +257,7 @@ impl Provider {
         self.model_option("models.audio.default").unwrap_or_else(|| {
             match self.driver() {
                 "eleven" => "eleven_multilingual_v2",
+                "mistral" => "voxtral-mini-tts-3-0",
                 "gemini" => "gemini-3.8-flash-lite-tts",
                 _ => "gpt-4o-mini-tts",
             }
@@ -269,6 +271,7 @@ impl Provider {
             match self.driver() {
                 "eleven" => "scribe_v2",
                 "groq" => "whisper-large-v3-turbo",
+                "mistral" => "voxtral-mini-transcribe-3-0",
                 "openai-compatible" => "",
                 "gemini" => "gemini-3.5-transcribe",
                 _ => "gpt-transcribe",
@@ -318,6 +321,7 @@ impl Provider {
                 "cohere" => "command-a-03-2025",
                 "deepseek" => "deepseek-flash",
                 "groq" => "openai/gpt-oss-120b",
+                "mistral" => "mistral-large-4-0",
                 "xai" => "grok-4.7",
                 "openai-compatible" => "",
                 "anthropic" => "claude-sonnet-5-5",
@@ -341,6 +345,7 @@ impl Provider {
                 "cohere" => "command-r7b-12-2024",
                 "deepseek" => "deepseek-flash",
                 "groq" => "openai/gpt-oss-20b",
+                "mistral" => "mistral-small-2603",
                 "xai" => "grok-4.20-non-reasoning",
                 "anthropic" => "claude-haiku-5-5",
                 "gemini" => "gemini-3.1-flash-lite",
@@ -363,6 +368,7 @@ impl Provider {
                 "cohere" => "command-a-plus-05-2026",
                 "deepseek" => "deepseek-v4-pro",
                 "groq" => "openai/gpt-oss-120b",
+                "mistral" => "mistral-large-4-0",
                 "xai" => "grok-4.7",
                 "anthropic" => "claude-fable-5-2",
                 "gemini" => "gemini-4-carbon",
@@ -380,6 +386,7 @@ impl Provider {
         self.model_option("models.embeddings.default").unwrap_or_else(|| {
             match self.driver() {
                 "cohere" => "embed-v4.0",
+                "mistral" => "mistral-embed-2312",
                 "jina" => "jina-embeddings-v4",
                 "voyageai" => "voyage-4",
                 "openai-compatible" => "",
@@ -399,6 +406,7 @@ impl Provider {
             .unwrap_or(match self.driver() {
                 "openai-compatible" => 0,
                 "jina" => 2048,
+                "mistral" => 1024,
                 "voyageai" => 1024,
                 "gemini" => 3072,
                 _ => 1536,
