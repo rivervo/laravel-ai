@@ -1347,6 +1347,7 @@ async fn audio(
         match provider.driver() {
             "openai" => crate::gateway::openai::generate_audio(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_audio(provider, &prompt, headers).await,
+            "eleven" => crate::gateway::elevenlabs::generate_audio(provider, &prompt, headers).await,
             _ => Err(unsupported(provider, "audio generation")),
         }
     };
@@ -1733,6 +1734,7 @@ async fn transcribe(
         match provider.driver() {
             "openai" => crate::gateway::openai::generate_transcription(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_transcription(provider, &prompt, headers).await,
+            "eleven" => crate::gateway::elevenlabs::generate_transcription(provider, &prompt, headers).await,
             "openai-compatible" => {
                 crate::gateway::chat::generate_transcription(
                     provider,

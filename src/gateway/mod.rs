@@ -2,6 +2,7 @@
 
 pub(crate) mod anthropic;
 pub(crate) mod chat;
+pub(crate) mod elevenlabs;
 pub(crate) mod embedding_providers;
 pub(crate) mod gemini;
 pub(crate) mod openai;

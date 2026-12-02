@@ -245,6 +245,7 @@ impl Provider {
     pub fn default_audio_model(&self) -> String {
         self.model_option("models.audio.default").unwrap_or_else(|| {
             match self.driver() {
+                "eleven" => "eleven_multilingual_v2",
                 "gemini" => "gemini-3.8-flash-lite-tts",
                 _ => "gpt-4o-mini-tts",
             }
@@ -256,6 +257,7 @@ impl Provider {
     pub fn default_transcription_model(&self) -> String {
         self.model_option("models.transcription.default").unwrap_or_else(|| {
             match self.driver() {
+                "eleven" => "scribe_v2",
                 "openai-compatible" => "",
                 "gemini" => "gemini-3.5-transcribe",
                 _ => "gpt-transcribe",
