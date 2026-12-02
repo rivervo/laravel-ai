@@ -292,6 +292,72 @@ impl Type {
         &self.properties
     }
 
+    /// A type from a JSON Schema object: `JsonSchema::fromArray()`. `None` when its `type` is
+    /// missing or unsupported.
+    #[must_use]
+    pub fn from_value(schema: &Value) -> Option<Self> {
+        let schema = schema.as_object()?;
+        let names: Vec<&str> = match schema.get("type")? {
+            Value::String(name) => vec![name.as_str()],
+            Value::Array(names) => names.iter().map(Value::as_str).collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let nullable = names.contains(&"null");
+        let names: Vec<&str> = names.into_iter().filter(|name| *name != "null").collect();
+        let kind = match names.as_slice() {
+            ["array"] => Kind::Array,
+            ["boolean"] => Kind::Boolean,
+            ["integer"] => Kind::Integer,
+            ["number"] => Kind::Number,
+            ["object"] => Kind::Object,
+            ["string"] => Kind::String,
+            [] => return None,
+            several if several.iter().all(|name| SUPPORTED_UNION.contains(name)) && several.len() > 1 => {
+                Kind::Union(several.iter().map(|name| (*name).to_owned()).collect())
+            }
+            _ => return None,
+        };
+        let mut result = Self::new(kind);
+        result.nullable = nullable;
+        let string = |key: &str| schema.get(key).and_then(Value::as_str).map(str::to_owned);
+        let count = |key: &str| schema.get(key).and_then(Value::as_u64);
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for (key, value) in schema {
+            match key.as_str() {
+                "type" | "required" => {}
+                "title" => result.title = string("title"),
+                "description" => result.description = string("description"),
+                "default" => result.default = Some(value.clone()),
+                "enum" => result.enumeration = value.as_array().cloned(),
+                "minLength" => result.min_length = count("minLength"),
+                "maxLength" => result.max_length = count("maxLength"),
+                "pattern" => result.pattern = string("pattern"),
+                "format" => result.format = string("format"),
+                "minimum" => result.minimum = Some(value.clone()),
+                "maximum" => result.maximum = Some(value.clone()),
+                "multipleOf" => result.multiple_of = Some(value.clone()),
+                "minItems" => result.min_items = count("minItems"),
+                "maxItems" => result.max_items = count("maxItems"),
+                "items" => result.items = Self::from_value(value).map(Box::new),
+                "uniqueItems" => result.unique_items = value.as_bool() == Some(true),
+                "additionalProperties" => result.additional_properties = value.as_bool(),
+                "properties" => {
+                    for (name, property) in value.as_object()? {
+                        let mut property = Self::from_value(property)?;
+                        property.required = required.contains(&name.as_str());
+                        result.properties.push((name.clone(), property));
+                    }
+                }
+                _ => result.extra.push((key.clone(), value.clone())),
+            }
+        }
+        Some(result)
+    }
+
     /// The schema as JSON, in the order `illuminate/json-schema` writes its members.
     #[must_use]
     pub fn to_value(&self) -> Value {

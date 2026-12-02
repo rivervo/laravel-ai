@@ -18,6 +18,8 @@ pub mod events;
 pub mod files;
 mod gateway;
 mod lab;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod media;
 pub mod messages;
 pub mod middleware;
