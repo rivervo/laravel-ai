@@ -122,3 +122,95 @@ async fn agents_call_mcp_server_tools(_app: Application) -> laravel::Result<()> 
     );
     Ok(())
 }
+
+mod remote {
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::future::BoxFuture;
+    use laravel_ai::mcp::McpTool;
+    use laravel_ai::schema::JsonSchema as AiSchema;
+    use laravel_ai::{Request, Tool};
+    use laravel_mcp::client::{Client, Transport};
+    use serde_json::{Map, Value, json};
+
+    /// Answers `initialize`, `tools/list` and `tools/call` from a script.
+    #[derive(Clone)]
+    struct Scripted(Arc<Mutex<(Vec<String>, Option<Value>, Vec<Value>)>>);
+
+    impl Transport for Scripted {
+        fn connect(&mut self) -> BoxFuture<'_, laravel::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn send(&mut self, message: String, _headers: Vec<(String, String)>) -> BoxFuture<'_, laravel::Result<()>> {
+            let frame: Value = serde_json::from_str(&message).unwrap();
+            let mut state = self.0.lock().unwrap();
+            if frame["method"] == "server/discover" {
+                state.0.push(json!({ "jsonrpc": "2.0", "id": frame["id"], "error": { "code": -32601, "message": "Method not found." } }).to_string());
+            } else if frame["method"] == "initialize" {
+                state.0.push(json!({ "jsonrpc": "2.0", "id": frame["id"], "result": { "protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": { "name": "Remote", "version": "1" } } }).to_string());
+            } else if frame["method"] == "tools/list" {
+                state.0.push(json!({ "jsonrpc": "2.0", "id": frame["id"], "result": { "tools": [{
+                    "name": "lookup",
+                    "title": "Look up",
+                    "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "kind": { "const": "issue" } }, "required": ["query"] },
+                }] } }).to_string());
+            } else if frame["method"] == "tools/call" {
+                state.1 = Some(frame["params"].clone());
+                let result = state.2.remove(0);
+                state
+                    .0
+                    .push(json!({ "jsonrpc": "2.0", "id": frame["id"], "result": result }).to_string());
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive(&mut self) -> BoxFuture<'_, laravel::Result<String>> {
+            let message = self.0.lock().unwrap().0.remove(0);
+            Box::pin(async move { Ok(message) })
+        }
+
+        fn set_timeout_seconds(&mut self, _seconds: f64) {}
+
+        fn recipe(&self) -> Map<String, Value> {
+            Map::new()
+        }
+    }
+
+    #[laravel::test]
+    async fn remote_tools_are_prefixed_normalized_and_called() -> laravel::Result<()> {
+        let results = vec![
+            json!({ "content": [{ "type": "text", "text": "Found 2." }], "isError": false }),
+            json!({ "content": [], "isError": false, "structuredContent": { "count": 2 } }),
+            json!({ "content": [{ "type": "text", "text": "No access." }], "isError": true }),
+        ];
+        let transport = Scripted(Arc::new(Mutex::new((Vec::new(), None, results))));
+        let client = Client::new(transport.clone(), None);
+        let tool = McpTool::all(client.tools(None, None).await?).remove(0);
+
+        assert_eq!(tool.name(), "mcp_tools_lookup");
+        assert_eq!(tool.description(), "Look up");
+        assert_eq!(
+            AiSchema.object(tool.schema(&AiSchema)).to_value(),
+            json!({ "type": "object", "properties": { "query": { "type": "string" }, "kind": { "enum": ["issue"], "type": "string" } }, "required": ["query"] })
+        );
+
+        let mut arguments = Map::new();
+        arguments.insert("query".into(), json!("bugs"));
+        assert_eq!(tool.handle(Request::new(arguments)).await?, "Found 2.");
+        assert_eq!(
+            transport.0.lock().unwrap().1.clone().unwrap(),
+            json!({ "name": "lookup", "arguments": { "query": "bugs" } })
+        );
+        assert_eq!(tool.handle(Request::new(Map::new())).await?, "{\"count\":2}");
+        assert_eq!(
+            tool.handle(Request::new(Map::new())).await?,
+            "MCP tool error: No access."
+        );
+        Ok(())
+    }
+}

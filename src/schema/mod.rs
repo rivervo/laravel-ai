@@ -2,6 +2,7 @@
 //! AI's `ObjectSchema`.
 
 mod json_schema;
+pub mod normalizer;
 
 pub use json_schema::{JsonSchema, Properties, Type};
 
