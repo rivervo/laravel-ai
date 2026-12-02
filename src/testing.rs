@@ -57,6 +57,7 @@ pub(crate) struct State {
     pub embeddings: Vec<EmbeddingsPrompt>,
     pub media: crate::media::MediaFakes,
     pub files: crate::stored_files::FileFakes,
+    pub stores: crate::stores::StoreFakes,
 }
 
 /// The fakes of one application. Cloning shares them.

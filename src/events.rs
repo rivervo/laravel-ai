@@ -350,6 +350,138 @@ pub struct FileDeleted {
     pub file_id: String,
 }
 
+/// A store is about to be created: `CreatingStore`.
+#[derive(Debug, Clone, Event)]
+pub struct CreatingStore {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's name, description, files and expiry.
+    pub creation: crate::stores::StoreCreation,
+}
+
+/// A store was created: `StoreCreated`.
+#[derive(Debug, Clone, Event)]
+pub struct StoreCreated {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's name, description, files and expiry.
+    pub creation: crate::stores::StoreCreation,
+    /// The store.
+    pub store: crate::stores::Store,
+}
+
+/// Creating a store failed: `CreatingStoreFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct CreatingStoreFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's name, description, files and expiry.
+    pub creation: crate::stores::StoreCreation,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A file is about to be added to a store: `AddingFileToStore`.
+#[derive(Debug, Clone, Event)]
+pub struct AddingFileToStore {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+    /// The file's ID.
+    pub file_id: String,
+}
+
+/// A file was added to a store: `FileAddedToStore`.
+#[derive(Debug, Clone, Event)]
+pub struct FileAddedToStore {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+    /// The file's ID.
+    pub file_id: String,
+    /// The document's ID in the store.
+    pub document_id: String,
+}
+
+/// Adding a file to a store failed: `AddingFileToStoreFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct AddingFileToStoreFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+    /// The file's ID.
+    pub file_id: String,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A document is about to be removed from a store: `RemovingFileFromStore`.
+#[derive(Debug, Clone, Event)]
+pub struct RemovingFileFromStore {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+    /// The document's ID.
+    pub document_id: String,
+}
+
+/// A document was removed from a store: `FileRemovedFromStore`.
+#[derive(Debug, Clone, Event)]
+pub struct FileRemovedFromStore {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+    /// The document's ID.
+    pub document_id: String,
+}
+
+/// Removing a document from a store failed: `RemovingFileFromStoreFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct RemovingFileFromStoreFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+    /// The document's ID.
+    pub document_id: String,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A store was deleted: `StoreDeleted`.
+#[derive(Debug, Clone, Event)]
+pub struct StoreDeleted {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The store's ID.
+    pub store_id: String,
+}
+
 /// Dispatches inside an application; outside one there are no listeners.
 pub(crate) async fn dispatch<E: Send + Sync + 'static>(event: E) -> laravel::Result<()> {
     if laravel::context::Context::current().is_none() {
