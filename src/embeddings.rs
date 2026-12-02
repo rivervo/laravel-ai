@@ -390,6 +390,9 @@ impl Embeddings {
             let pending = self.clone();
             async move {
                 let model = model.unwrap_or_else(|| provider.default_embeddings_model());
+                let model = provider
+                    .required_model("embeddings", model)
+                    .map_err(|error| (error, String::new()))?;
                 let dimensions = pending
                     .dimensions
                     .filter(|dimensions| *dimensions > 0)

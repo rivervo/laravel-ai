@@ -1,6 +1,7 @@
 //! The gateways that talk to each provider's HTTP API.
 
 pub(crate) mod anthropic;
+pub(crate) mod chat;
 pub(crate) mod gemini;
 pub(crate) mod openai;
 
@@ -108,7 +109,11 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
         "openai" => return openai::stream_step(request, invocation_id),
         "anthropic" => return anthropic::stream_step(request, invocation_id),
         "gemini" => return gemini::stream_step(request, invocation_id),
-        _ => {}
+        driver => {
+            if let Some(flavor) = chat::flavor(driver) {
+                return chat::stream_step(request, invocation_id, flavor);
+            }
+        }
     }
     async_stream::try_stream! {
         let response = generate_text_step(&request).await?;
@@ -198,6 +203,9 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
         "openai" => openai::generate_text_step(request).await,
         "anthropic" => anthropic::generate_text_step(request).await,
         "gemini" => gemini::generate_text_step(request).await,
+        driver if chat::flavor(driver).is_some() => {
+            chat::generate_text_step(request, chat::flavor(driver).unwrap_or(&chat::OPENAI_COMPATIBLE)).await
+        }
         _ => Err(unsupported(&request.provider, "text generation").into()),
     }
 }
@@ -218,6 +226,19 @@ pub(crate) async fn generate_embeddings(
         }
         "gemini" => {
             gemini::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options, headers).await
+        }
+        "openai-compatible" => {
+            chat::generate_embeddings(
+                provider,
+                &chat::OPENAI_COMPATIBLE,
+                model,
+                inputs,
+                dimensions,
+                timeout,
+                provider_options,
+                headers,
+            )
+            .await
         }
         _ => Err(unsupported(provider, "embedding generation").into()),
     }

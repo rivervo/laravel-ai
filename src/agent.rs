@@ -531,6 +531,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         .model
         .or_else(|| agent.model())
         .unwrap_or_else(|| default_model(agent, &provider));
+    let model = provider.required_model("text", model)?;
     let timeout = pending.timeout.unwrap_or_else(|| agent.timeout());
     let invocation_id = pending
         .invocation_id
@@ -902,6 +903,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         .model
         .or_else(|| agent.model())
         .unwrap_or_else(|| default_model(agent, &provider));
+    let model = provider.required_model("text", model)?;
     let timeout = pending.timeout.unwrap_or_else(|| agent.timeout());
     let invocation_id = pending
         .invocation_id

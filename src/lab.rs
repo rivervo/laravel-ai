@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 3] = ["openai", "anthropic", "gemini"];
+const TEXT_DRIVERS: [&str; 4] = ["openai", "anthropic", "gemini", "openai-compatible"];
 
 impl Provider {
     /// The provider of this name in `ai.providers`. An unconfigured name is a provider whose
@@ -252,11 +252,25 @@ impl Provider {
     pub fn default_transcription_model(&self) -> String {
         self.model_option("models.transcription.default").unwrap_or_else(|| {
             match self.driver() {
+                "openai-compatible" => "",
                 "gemini" => "gemini-3.5-transcribe",
                 _ => "gpt-transcribe",
             }
             .to_owned()
         })
+    }
+
+    /// The model, or the error PHP's `openai-compatible` provider throws when no model was given
+    /// and none is configured.
+    pub(crate) fn required_model(&self, kind: &str, model: String) -> laravel::Result<String> {
+        if model.is_empty() && self.driver() == "openai-compatible" {
+            return Err(AiError::InvalidArgument(format!(
+                "The [{}] openai-compatible provider requires a default {kind} model. Set [models.{kind}.default] in its configuration or pass a model explicitly.",
+                self.name
+            ))
+            .into());
+        }
+        Ok(model)
     }
 
     fn model_option(&self, path: &str) -> Option<String> {
@@ -281,6 +295,7 @@ impl Provider {
     pub fn default_text_model(&self) -> String {
         self.model_option("models.text.default").unwrap_or_else(|| {
             match self.driver() {
+                "openai-compatible" => "",
                 "anthropic" => "claude-sonnet-5-5",
                 "gemini" => "gemini-4-hydrogen",
                 _ => "gpt-6.2-sol",
@@ -292,6 +307,9 @@ impl Provider {
     /// The cheapest model: `models.text.cheapest`, or the driver's cheapest.
     pub fn cheapest_text_model(&self) -> String {
         self.model_option("models.text.cheapest").unwrap_or_else(|| {
+            if self.driver() == "openai-compatible" {
+                return self.default_text_model();
+            }
             match self.driver() {
                 "anthropic" => "claude-haiku-5-5",
                 "gemini" => "gemini-3.1-flash-lite",
@@ -304,6 +322,9 @@ impl Provider {
     /// The smartest model: `models.text.smartest`, or the driver's smartest.
     pub fn smartest_text_model(&self) -> String {
         self.model_option("models.text.smartest").unwrap_or_else(|| {
+            if self.driver() == "openai-compatible" {
+                return self.default_text_model();
+            }
             match self.driver() {
                 "anthropic" => "claude-fable-5-2",
                 "gemini" => "gemini-4-carbon",
@@ -317,6 +338,7 @@ impl Provider {
     pub fn default_embeddings_model(&self) -> String {
         self.model_option("models.embeddings.default").unwrap_or_else(|| {
             match self.driver() {
+                "openai-compatible" => "",
                 "gemini" => "gemini-embedding-2",
                 _ => "text-embedding-3-small",
             }
@@ -331,6 +353,7 @@ impl Provider {
             .and_then(serde_json::Value::as_u64)
             .and_then(|dimensions| u32::try_from(dimensions).ok())
             .unwrap_or(match self.driver() {
+                "openai-compatible" => 0,
                 "gemini" => 3072,
                 _ => 1536,
             })

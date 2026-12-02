@@ -1638,6 +1638,9 @@ impl PendingTranscriptionGeneration {
             let pending = self.clone();
             async move {
                 let model = model.unwrap_or_else(|| provider.default_transcription_model());
+                let model = provider
+                    .required_model("transcription", model)
+                    .map_err(|error| (error, String::new()))?;
                 let options = pending.provider_options.resolve(&provider);
                 let headers = headers_of(&pending.headers.resolve(&provider));
                 transcribe(&provider, &model, pending, options, headers)
@@ -1730,6 +1733,15 @@ async fn transcribe(
         match provider.driver() {
             "openai" => crate::gateway::openai::generate_transcription(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_transcription(provider, &prompt, headers).await,
+            "openai-compatible" => {
+                crate::gateway::chat::generate_transcription(
+                    provider,
+                    &crate::gateway::chat::OPENAI_COMPATIBLE,
+                    &prompt,
+                    headers,
+                )
+                .await
+            }
             _ => Err(unsupported(provider, "transcription")),
         }
     };
