@@ -193,11 +193,7 @@ impl File {
                 };
                 disk.get(path).await?.to_vec()
             }
-            FileSource::Remote { url } => laravel::http::client::get(url)
-                .ensure_successful()
-                .await?
-                .bytes()
-                .to_vec(),
+            FileSource::Remote { url } => crate::untrusted_url::fetch(url).await?.body,
             FileSource::Provider { .. } => {
                 return Err(crate::error::AiError::Unsupported("A provider file has no local content.".into()).into());
             }
@@ -230,8 +226,26 @@ impl File {
         if !inline {
             return Ok(self.clone());
         }
-        let content = self.content().await?;
-        let mime = self.mime_type(Some(&content));
+        let (content, mime) = match &self.source {
+            // `HasRemoteContent::mimeType()`: the given type, or the response's `Content-Type`.
+            FileSource::Remote { url } => {
+                let fetched = crate::untrusted_url::fetch(url).await?;
+                let declared = fetched
+                    .content_type
+                    .as_deref()
+                    .and_then(|content_type| content_type.split(';').next())
+                    .map(str::trim)
+                    .filter(|content_type| !content_type.is_empty())
+                    .map(str::to_owned);
+                let mime = self.mime.clone().or(declared);
+                (fetched.body, mime)
+            }
+            _ => {
+                let content = self.content().await?;
+                let mime = self.mime_type(Some(&content));
+                (content, mime)
+            }
+        };
         Ok(Self {
             kind: self.kind,
             source: FileSource::Base64 {

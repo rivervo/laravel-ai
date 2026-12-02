@@ -24,10 +24,11 @@ pub mod schema;
 pub mod stream;
 mod testing;
 pub mod tools;
+pub mod untrusted_url;
 mod vercel;
 
 pub use crate::agent::{Agent, AgentFake, AnonymousAgent, PendingPrompt, agent, agent_name};
-pub use crate::config::{AiConfig, ProviderConfig};
+pub use crate::config::{AiConfig, ProviderConfig, RemoteFiles};
 pub use crate::conversations::{ConversationState, Participant, RemembersConversations};
 pub use crate::embeddings::{Embeddings, EmbeddingsFake, EmbeddingsResponse};
 pub use crate::error::AiError;

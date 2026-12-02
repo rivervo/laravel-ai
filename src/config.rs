@@ -67,6 +67,10 @@ pub struct AiConfig {
     /// config file doesn't list it.
     pub conversations: Conversations,
 
+    /// Limits on fetching remote files: `ai.remote_files`, which Laravel AI reads although its
+    /// config file doesn't list it.
+    pub remote_files: RemoteFiles,
+
     #[doc(hidden)]
     pub __state: AiState,
 }
@@ -99,6 +103,24 @@ pub struct EmbeddingsCaching {
     pub store: String,
     /// Whether each input is cached on its own.
     pub individually: bool,
+}
+
+/// The `ai.remote_files` settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFiles {
+    /// The largest remote file fetched, in kilobytes: `ai.remote_files.max_size`, 100 MB.
+    pub max_size: u64,
+    /// Hosts fetched without the public-address check: `ai.remote_files.allowed_hosts`.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for RemoteFiles {
+    fn default() -> Self {
+        Self {
+            max_size: 100 * 1024,
+            allowed_hosts: Vec::new(),
+        }
+    }
 }
 
 /// The `ai.conversations` settings.

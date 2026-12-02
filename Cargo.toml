@@ -25,6 +25,7 @@ laravel-rust = { version = "0.1.4", default-features = false, features = ["datab
 async-stream = "0.3"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["net"] }
 inventory = "0.3"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
