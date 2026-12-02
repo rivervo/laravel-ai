@@ -968,6 +968,7 @@ async fn image(
         match provider.driver() {
             "openai" | "azure" | "xai" => crate::gateway::openai::generate_image(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_image(provider, &prompt, headers).await,
+            "openrouter" => crate::gateway::openrouter::generate_image(provider, &prompt, headers).await,
             _ => Err(unsupported(provider, "image generation")),
         }
     };
@@ -1348,6 +1349,7 @@ async fn audio(
             "openai" => crate::gateway::openai::generate_audio(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_audio(provider, &prompt, headers).await,
             "mistral" => crate::gateway::mistral::generate_audio(provider, &prompt, headers).await,
+            "openrouter" => crate::gateway::openrouter::generate_audio(provider, &prompt, headers).await,
             "eleven" => crate::gateway::elevenlabs::generate_audio(provider, &prompt, headers).await,
             _ => Err(unsupported(provider, "audio generation")),
         }
@@ -1737,6 +1739,7 @@ async fn transcribe(
             "gemini" => crate::gateway::gemini::generate_transcription(provider, &prompt, headers).await,
             "groq" => crate::gateway::groq::generate_transcription(provider, &prompt, headers).await,
             "mistral" => crate::gateway::mistral::generate_transcription(provider, &prompt, headers).await,
+            "openrouter" => crate::gateway::openrouter::generate_transcription(provider, &prompt, headers).await,
             "eleven" => crate::gateway::elevenlabs::generate_transcription(provider, &prompt, headers).await,
             "openai-compatible" => {
                 crate::gateway::chat::generate_transcription(

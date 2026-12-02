@@ -210,6 +210,14 @@ impl Files {
                 let data = json_body(&response)?;
                 Ok(FileResponse::new(text(&data["name"]), data["mimeType"].as_str(), None))
             }
+            "openrouter" => {
+                let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+                    openrouter(&provider).get(format!("files/{id}"))
+                })
+                .await?;
+                let data = json_body(&response)?;
+                Ok(FileResponse::new(text(&data["id"]), data["mime_type"].as_str(), None))
+            }
             _ => {
                 let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
                     crate::gateway::openai::request(&provider, 60).get(format!("files/{id}"))
@@ -326,6 +334,13 @@ impl Files {
                     let id = gemini_id(file_id)?;
                     send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
                         crate::gateway::gemini::request(&provider, 60).delete(id.clone())
+                    })
+                    .await?;
+                }
+                "openrouter" => {
+                    let id = resource_id(file_id)?;
+                    send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+                        openrouter(&provider).delete(format!("files/{id}"))
                     })
                     .await?;
                 }
@@ -599,6 +614,17 @@ async fn upload(provider: &Provider, file: &File) -> laravel::Result<StoredFileR
             .await?;
             text(&json_body(&response)?["file"]["name"])
         }
+        "openrouter" => {
+            let form = fields(&file.provider_options);
+            let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+                with_headers(openrouter(provider))
+                    .post("files")
+                    .attach("file", attachment())
+                    .form(form.clone())
+            })
+            .await?;
+            text(&json_body(&response)?["id"])
+        }
         _ => {
             let mut options = Map::new();
             options.insert("purpose".into(), json!(if provider.driver() == "azure" { "assistants" } else { "user_data" }));
@@ -699,6 +725,17 @@ fn anthropic(provider: &Provider) -> laravel::http::client::PendingRequest {
     crate::gateway::anthropic::request(provider, 60).header("anthropic-beta", "files-api-2025-04-14")
 }
 
+/// `OpenRouterFileGateway`'s client: the Files API rejects the in-region endpoints with a 403,
+/// so its base URL is fixed.
+fn openrouter(provider: &Provider) -> laravel::http::client::PendingRequest {
+    crate::gateway::client(
+        provider,
+        "https://openrouter.ai/api/v1",
+        crate::gateway::completions::bearer_headers(provider, true),
+        60,
+    )
+}
+
 /// Anthropic's own "overloaded" status, 529, and the shared gateway codes.
 const ANTHROPIC_ERRORS: ErrorHandling = ErrorHandling {
     overloaded_status_codes: &[529, 502, 503, 504, 520, 522, 524],
@@ -710,7 +747,10 @@ fn file_provider(name: Option<&str>) -> laravel::Result<Provider> {
     let config = config::current();
     let name = name.map_or_else(|| config.default.clone(), str::to_owned);
     let provider = Provider::named(&config, &name);
-    if matches!(provider.driver(), "openai" | "azure" | "anthropic" | "gemini") {
+    if matches!(
+        provider.driver(),
+        "openai" | "azure" | "anthropic" | "gemini" | "openrouter"
+    ) {
         Ok(provider)
     } else {
         Err(AiError::Unsupported(format!(

@@ -454,6 +454,41 @@ pub(crate) fn definitions(provider: &Provider, tools: &Tools) -> laravel::Result
                 definition.extend(options);
                 Value::Object(definition)
             }
+            // `OpenRouterGateway::mapWebFetchTool()` and `mapWebSearchTool()`, with
+            // `OpenRouterProvider::serverToolOptions()`.
+            ("openrouter", ProviderTool::WebFetch(_) | ProviderTool::WebSearch(_)) => {
+                let (kind, max, domains, location) = match tool {
+                    ProviderTool::WebFetch(fetch) => {
+                        ("openrouter:web_fetch", fetch.max_searches, &fetch.allowed_domains, None)
+                    }
+                    ProviderTool::WebSearch(search) => (
+                        "openrouter:web_search",
+                        search.max_searches,
+                        &search.allowed_domains,
+                        search.location_value(),
+                    ),
+                    _ => unreachable!("matched above"),
+                };
+                let mut parameters = Map::new();
+                put_some(
+                    &mut parameters,
+                    "max_uses",
+                    max.filter(|max| *max > 0).map(|max| json!(max)),
+                );
+                put_some(
+                    &mut parameters,
+                    "allowed_domains",
+                    (!domains.is_empty()).then(|| json!(domains)),
+                );
+                put_some(&mut parameters, "user_location", location);
+                let parameters = plus(parameters, options);
+                let mut definition = Map::new();
+                definition.insert("type".into(), json!(kind));
+                if !parameters.is_empty() {
+                    definition.insert("parameters".into(), Value::Object(parameters));
+                }
+                Value::Object(definition)
+            }
             (_, ProviderTool::ToolSearch(search)) => {
                 if search.tools.is_empty() {
                     continue;

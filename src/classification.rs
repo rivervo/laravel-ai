@@ -693,7 +693,7 @@ async fn classify(
     provider_options: Map<String, Value>,
     headers: Vec<(String, String)>,
 ) -> laravel::Result<ClassificationResponse> {
-    if !matches!(provider.driver(), "typesafe" | "openai" | "gemini") {
+    if !matches!(provider.driver(), "typesafe" | "openai" | "gemini" | "openrouter") {
         return Err(unsupported(provider, "classification"));
     }
     let invocation_id = laravel::str::uuid7().to_string();
@@ -923,6 +923,25 @@ async fn gateway_classify(
             gemini_payload(prompt).await?,
             crate::gateway::gemini::request(provider, prompt.timeout).post("decisions"),
         ),
+        "openrouter" => {
+            // `OpenRouterClassificationGateway::baseUrl()`: the Decisions API is served outside
+            // of the versioned API.
+            let base = provider
+                .config()
+                .url
+                .clone()
+                .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned());
+            let base = base.trim_end_matches('/');
+            let base = base.strip_suffix("/v1").unwrap_or(base).to_owned();
+            let request = client(
+                provider,
+                &base,
+                crate::gateway::completions::bearer_headers(provider, true),
+                prompt.timeout,
+            )
+            .post("/alpha/decisions");
+            (openrouter_payload(prompt).await?, request)
+        }
         _ => {
             let (body, images) = typesafe_payload(prompt).await?;
             if images {
@@ -1202,6 +1221,51 @@ fn decision_answer(answer: &Value, question: Option<&Question>) -> Option<Answer
         }
         _ => None,
     }
+}
+
+/// `AnswersQuestions::payload()` with `OpenRouterClassificationGateway::stateWithImages()`.
+async fn openrouter_payload(prompt: &ClassificationPrompt) -> laravel::Result<Map<String, Value>> {
+    let state = if prompt.attachments.is_empty() {
+        prompt.state.clone()
+    } else {
+        let mut state = match &prompt.state {
+            Value::Array(items) => items.clone(),
+            Value::Object(map) if map.is_empty() => Vec::new(),
+            state => vec![state.clone()],
+        };
+        for (name, file) in &prompt.attachments {
+            if let Some(name) = name {
+                state.push(json!(format!("{name}:")));
+            }
+            let (bytes, mime) = inline_image(
+                file,
+                "OpenRouter decisions",
+                &[("image/jpeg", "JPEG"), ("image/png", "PNG"), ("image/webp", "WebP")],
+            )
+            .await?;
+            let mut image = file.provider_options.clone();
+            image.insert("type".into(), json!("image_url"));
+            image.insert(
+                "image_url".into(),
+                json!({ "url": format!(
+                    "data:{mime};base64,{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+                ) }),
+            );
+            state.push(Value::Object(image));
+        }
+        Value::Array(state)
+    };
+    let questions: Map<String, Value> = prompt
+        .questions
+        .iter()
+        .map(|(key, question)| (key.clone(), decision_question(question, false)))
+        .collect();
+    let mut body = Map::new();
+    body.insert("model".into(), json!(prompt.model));
+    body.insert("state".into(), state);
+    body.insert("questions".into(), Value::Object(questions));
+    Ok(body)
 }
 
 /// `GeminiClassificationGateway::payload()`.
