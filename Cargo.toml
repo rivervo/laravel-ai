@@ -24,6 +24,7 @@ mysql = ["laravel-rust/database-mysql"]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database"] }
 async-stream = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+inventory = "0.3"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

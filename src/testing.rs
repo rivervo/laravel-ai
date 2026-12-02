@@ -52,6 +52,7 @@ pub(crate) enum Responses {
 pub(crate) struct State {
     pub agents: HashMap<TypeId, Responses>,
     pub prompts: HashMap<TypeId, Vec<AgentPrompt>>,
+    pub queued: HashMap<TypeId, Vec<crate::broadcasting::QueuedAgentPrompt>>,
     pub embeddings_faked: bool,
     pub embeddings: Vec<EmbeddingsPrompt>,
 }

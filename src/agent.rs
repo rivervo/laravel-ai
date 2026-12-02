@@ -95,6 +95,18 @@ pub trait Agent: Send + Sync + 'static {
         false
     }
 
+    /// The stream events not to broadcast, by class name such as `TextDelta`: the
+    /// `#[WithoutBroadcasting]` attribute.
+    fn without_broadcasting(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// The agent as JSON, for the queue: set by [`queueable!`](crate::queueable).
+    #[doc(hidden)]
+    fn __queue_payload(&self) -> Option<laravel::Result<(&'static str, serde_json::Value)>> {
+        None
+    }
+
     /// The model: the `#[Model]` attribute. The provider's default when `None`.
     fn model(&self) -> Option<String> {
         None
@@ -203,6 +215,78 @@ impl<A: Agent> PendingPrompt<'_, A> {
                 .collect(),
         );
         self
+    }
+
+    /// Streams the answer and broadcasts each event to the channels as it arrives, then returns
+    /// the whole answer: `broadcast()`. Events named by [`Agent::without_broadcasting`] are not
+    /// broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`stream`](Self::stream) and the broadcasts do.
+    pub async fn broadcast(
+        self,
+        channels: Vec<laravel::broadcast::Channel>,
+    ) -> laravel::Result<crate::stream::StreamedAgentResponse> {
+        let without = self.agent.without_broadcasting();
+        let mut stream = self.stream()?;
+        while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
+            let event = event?;
+            if !crate::broadcasting::excluded(&without, &event) {
+                crate::broadcasting::broadcast(&event, &channels).await?;
+            }
+        }
+        stream.collect().await
+    }
+
+    /// `broadcastNow()`: broadcasts are sent as they happen, as [`broadcast`](Self::broadcast)
+    /// already does.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`broadcast`](Self::broadcast) does.
+    pub async fn broadcast_now(
+        self,
+        channels: Vec<laravel::broadcast::Channel>,
+    ) -> laravel::Result<crate::stream::StreamedAgentResponse> {
+        self.broadcast(channels).await
+    }
+
+    /// Prompts the agent on a queue worker: `queue()`. The agent must be declared with
+    /// [`queueable!`](crate::queueable).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the agent isn't queueable or the job can't be dispatched.
+    pub async fn queue(self) -> laravel::Result<()> {
+        self.queue_with(None).await
+    }
+
+    /// Streams and broadcasts the answer on a queue worker: `broadcastOnQueue()`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the agent isn't queueable or the job can't be dispatched.
+    pub async fn broadcast_on_queue(self, channels: Vec<laravel::broadcast::Channel>) -> laravel::Result<()> {
+        self.queue_with(Some(channels)).await
+    }
+
+    async fn queue_with(self, channels: Option<Vec<laravel::broadcast::Channel>>) -> laravel::Result<()> {
+        let queued = crate::broadcasting::QueuedAgentPrompt {
+            prompt: self.prompt.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+        };
+        if testing::is_faked::<A>() {
+            testing::state().with(|state| state.queued.entry(TypeId::of::<A>()).or_default().push(queued.clone()));
+        }
+        let (name, payload) = self.agent.__queue_payload().ok_or_else(|| {
+            crate::error::AiError::Unsupported(format!(
+                "The agent [{}] isn't queueable: declare it with `laravel_ai::queueable!`.",
+                type_name::<A>()
+            ))
+        })??;
+        crate::broadcasting::dispatch(name, payload, queued, channels.as_deref()).await
     }
 
     /// The providers and models to try, in order: `getProvidersAndModelsForFailover()`.
@@ -1029,6 +1113,56 @@ impl<A: Agent> AgentFake<A> {
     #[track_caller]
     pub fn assert_never_prompted(&self) {
         assert!(self.prompts().is_empty(), "An unexpected prompt was received.");
+    }
+
+    fn queued(&self) -> Vec<crate::broadcasting::QueuedAgentPrompt> {
+        testing::state().with(|state| state.queued.get(&TypeId::of::<A>()).cloned().unwrap_or_default())
+    }
+
+    /// Asserts a queued prompt matched: `assertQueued(fn ($prompt) => ...)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when none matched.
+    #[track_caller]
+    pub fn assert_queued(&self, matches: impl Fn(&crate::broadcasting::QueuedAgentPrompt) -> bool) {
+        assert!(
+            self.queued().iter().any(matches),
+            "An expected queued prompt was not received."
+        );
+    }
+
+    /// Asserts a queued prompt contained `text`: `assertQueued('...')`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when none did.
+    #[track_caller]
+    pub fn assert_queued_with(&self, text: &str) {
+        self.assert_queued(|prompt| prompt.contains(text));
+    }
+
+    /// Asserts no queued prompt matched: `assertNotQueued`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when one did.
+    #[track_caller]
+    pub fn assert_not_queued(&self, matches: impl Fn(&crate::broadcasting::QueuedAgentPrompt) -> bool) {
+        assert!(
+            !self.queued().iter().any(matches),
+            "An unexpected queued prompt was received."
+        );
+    }
+
+    /// Asserts nothing was queued: `assertNeverQueued`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when something was.
+    #[track_caller]
+    pub fn assert_never_queued(&self) {
+        assert!(self.queued().is_empty(), "An unexpected queued prompt was received.");
     }
 }
 
