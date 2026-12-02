@@ -29,6 +29,8 @@ pub struct AgentResponse {
     pub steps: Vec<Step>,
     /// The structured output, for agents with a schema.
     pub structured: Option<Map<String, Value>>,
+    /// The conversation the answer was stored in, for an agent that remembers conversations.
+    pub conversation_id: Option<String>,
 }
 
 static NULL: Value = Value::Null;

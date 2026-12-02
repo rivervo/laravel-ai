@@ -55,6 +55,17 @@ pub trait Agent: Send + Sync + 'static {
     /// The tools the agent may call: `HasTools::tools()`.
     fn tools(&self, _tools: &mut Tools) {}
 
+    /// The agent's conversation state, for an agent that remembers conversations: the
+    /// `RemembersConversations` trait. See [`ConversationState`](crate::conversations::ConversationState).
+    fn conversation(&self) -> Option<&crate::conversations::ConversationState> {
+        None
+    }
+
+    /// How many stored messages a remembered conversation replays: `maxConversationMessages()`.
+    fn max_conversation_messages(&self) -> usize {
+        100
+    }
+
     /// The structured output's properties, for a structured agent: `HasStructuredOutput::schema()`.
     fn schema(&self, _schema: &JsonSchema) -> Option<Properties> {
         None
@@ -225,7 +236,31 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
     };
     let schema = agent.schema(&JsonSchema);
 
-    if let Some(response) = fake_response::<A>(&prompt, schema.as_ref(), &invocation_id) {
+    let (history, turn) = crate::conversations::begin(agent.conversation(), agent.max_conversation_messages()).await?;
+    let agent_class = agent_name.clone();
+    let remember = async |response: &mut AgentResponse, faked: bool, error: Option<&str>| -> laravel::Result<()> {
+        if let (Some(state), Some(turn)) = (agent.conversation(), turn.as_ref()) {
+            response.conversation_id = crate::conversations::remember(
+                state,
+                turn,
+                &agent_class,
+                provider.name(),
+                &pending.prompt,
+                &response.text,
+                &response.steps,
+                &response.usage,
+                &response.meta,
+                response.structured.is_some(),
+                error,
+                faked,
+            )
+            .await?;
+        }
+        Ok(())
+    };
+
+    if let Some(mut response) = fake_response::<A>(&prompt, schema.as_ref(), &invocation_id) {
+        remember(&mut response, true, None).await?;
         return Ok(response);
     }
 
@@ -250,8 +285,9 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
         |steps| steps.max(1),
     );
 
-    let mut messages = agent.messages();
-    messages.push(Message::user(pending.prompt));
+    let mut messages = history;
+    messages.extend(agent.messages());
+    messages.push(Message::user(pending.prompt.clone()));
 
     let mut steps: Vec<Step> = Vec::new();
     let mut usage = TextUsage::default();
@@ -272,7 +308,25 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
             },
             timeout,
         };
-        let response = gateway::generate_text_step(&request).await?;
+        let response = match gateway::generate_text_step(&request).await {
+            Ok(response) => response,
+            Err(error) => {
+                // `rememberFailedTurn()`: a turn that completed steps is kept, failed.
+                if !steps.is_empty() {
+                    let mut failed = AgentResponse {
+                        invocation_id: invocation_id.clone(),
+                        text: last.text.clone(),
+                        usage,
+                        meta: last.meta.clone(),
+                        steps: steps.clone(),
+                        structured: None,
+                        conversation_id: None,
+                    };
+                    remember(&mut failed, false, Some(&error.to_string())).await?;
+                }
+                return Err(error);
+            }
+        };
         usage = usage.add(&response.usage);
 
         let wants_tools = response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
@@ -308,14 +362,16 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
         messages.push(Message::ToolResult { tool_results: results });
     }
 
-    let response = AgentResponse {
+    let mut response = AgentResponse {
         invocation_id: invocation_id.clone(),
         text: last.text.clone(),
         usage,
         meta: last.meta.clone(),
         steps,
         structured: schema.as_ref().map(|_| last.structured.clone().unwrap_or_default()),
+        conversation_id: None,
     };
+    remember(&mut response, false, None).await?;
     events::dispatch(AgentPrompted {
         invocation_id,
         prompt,
@@ -359,32 +415,93 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         timeout,
     };
     let meta = Meta::new(provider.name(), &model);
+    let turn = crate::conversations::turn_for(agent.conversation());
+    let state = agent.conversation().cloned();
+    let max_messages = agent.max_conversation_messages();
+    let conversation_shown = turn.as_ref().filter(|turn| turn.remembers).and_then(|turn| {
+        turn.pending_id.clone().or_else(|| {
+            state
+                .as_ref()
+                .and_then(crate::conversations::ConversationState::current)
+        })
+    });
+    let prompt_text = pending.prompt.clone();
+    let remember_streamed = {
+        let state = state.clone();
+        let agent_class = agent_name.clone();
+        let provider_name = provider.name().to_owned();
+        let prompt_text = prompt_text.clone();
+        let turn = turn.clone();
+        move |response: StreamedAgentResponse, faked: bool, error: Option<String>| {
+            let (state, turn) = (state.clone(), turn.clone());
+            let (agent_class, provider_name, prompt_text) =
+                (agent_class.clone(), provider_name.clone(), prompt_text.clone());
+            async move {
+                if let (Some(state), Some(turn)) = (state, turn) {
+                    crate::conversations::remember(
+                        &state,
+                        &turn,
+                        &agent_class,
+                        &provider_name,
+                        &prompt_text,
+                        &response.text,
+                        &response.steps,
+                        &response.usage,
+                        &response.meta,
+                        false,
+                        error.as_deref(),
+                        faked,
+                    )
+                    .await?;
+                }
+                laravel::Result::Ok(())
+            }
+        }
+    };
+    let finish = |response: StreamableAgentResponse| match &conversation_shown {
+        Some(id) => response.within_conversation(id.clone()),
+        None => response,
+    };
 
     if let Some(fake) = fake_response::<A>(&prompt, None, &invocation_id) {
         let id = invocation_id.clone();
-        let events = async_stream::try_stream! {
-            let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
-            yield event(StreamEventKind::StreamStart {
-                provider: prompt.provider.clone(),
-                model: prompt.model.clone(),
-                metadata: None,
-            });
-            if !fake.text.is_empty() {
-                let message_id = event_id();
-                yield event(StreamEventKind::TextStart { message_id: message_id.clone() });
-                for (index, word) in fake.text.split(' ').enumerate() {
-                    let delta = if index > 0 { format!(" {word}") } else { word.to_owned() };
-                    yield event(StreamEventKind::TextDelta { message_id: message_id.clone(), delta });
-                }
-                yield event(StreamEventKind::TextEnd { message_id });
+        let fake_meta = meta.clone();
+        let remember = remember_streamed.clone();
+        let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
+        let mut all = vec![event(StreamEventKind::StreamStart {
+            provider: prompt.provider.clone(),
+            model: prompt.model.clone(),
+            metadata: None,
+        })];
+        if !fake.text.is_empty() {
+            let message_id = event_id();
+            all.push(event(StreamEventKind::TextStart {
+                message_id: message_id.clone(),
+            }));
+            for (index, word) in fake.text.split(' ').enumerate() {
+                let delta = if index > 0 { format!(" {word}") } else { word.to_owned() };
+                all.push(event(StreamEventKind::TextDelta {
+                    message_id: message_id.clone(),
+                    delta,
+                }));
             }
-            yield event(StreamEventKind::StreamEnd {
-                reason: FinishReason::Stop.as_str().to_owned(),
-                usage: TextUsage::default(),
-                steps: fake.steps.clone(),
-            });
+            all.push(event(StreamEventKind::TextEnd { message_id }));
+        }
+        all.push(event(StreamEventKind::StreamEnd {
+            reason: FinishReason::Stop.as_str().to_owned(),
+            usage: TextUsage::default(),
+            steps: fake.steps.clone(),
+        }));
+        let events = async_stream::stream! {
+            for streamed in all.clone() {
+                yield Ok::<StreamEvent, laravel::Error>(streamed);
+            }
+            if let Err(error) = remember(StreamedAgentResponse::from_events(id.clone(), all, fake_meta), true, None).await {
+                yield Err(error);
+            }
         };
-        return Ok(StreamableAgentResponse::new(invocation_id, events, meta));
+        let events: futures_util::stream::BoxStream<'static, laravel::Result<StreamEvent>> = Box::pin(events);
+        return Ok(finish(StreamableAgentResponse::new(invocation_id, events, meta)));
     }
 
     provider.ensure_text()?;
@@ -402,8 +519,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         },
         |steps| steps.max(1),
     );
-    let mut messages = agent.messages();
-    messages.push(Message::user(pending.prompt));
+    let agent_messages = agent.messages();
     let base = StepRequest {
         provider: provider.clone(),
         model: model.clone(),
@@ -428,7 +544,9 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         let mut steps: Vec<Step> = Vec::new();
         let mut usage = TextUsage::default();
         let mut final_reason: Option<FinishReason> = None;
-        let mut messages = messages;
+        let mut messages = crate::conversations::history(state.as_ref(), max_messages).await?;
+        messages.extend(agent_messages);
+        messages.push(Message::user(prompt_text.clone()));
 
         for step_number in 0..max_steps {
             let is_final_step = step_number + 1 >= max_steps;
@@ -469,6 +587,11 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                     Some(StreamEventKind::Error { message, .. }) => message,
                     _ => "The provider ended the stream without a response.".to_owned(),
                 };
+                if !steps.is_empty() {
+                    let mut partial = StreamedAgentResponse::from_events(id.clone(), all.clone(), stream_meta.clone());
+                    partial.steps = steps.clone();
+                    remember_streamed(partial, false, Some(message.clone())).await?;
+                }
                 Err(crate::error::AiError::Stream(message))?;
                 return;
             };
@@ -541,10 +664,11 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         yield end;
 
         let response = StreamedAgentResponse::from_events(id.clone(), all, stream_meta);
+        remember_streamed(response.clone(), false, None).await?;
         events::dispatch(crate::events::AgentStreamed { invocation_id: id.clone(), prompt: prompt.clone(), response }).await?;
     };
 
-    Ok(StreamableAgentResponse::new(invocation_id, events, meta))
+    Ok(finish(StreamableAgentResponse::new(invocation_id, events, meta)))
 }
 
 /// Runs a tool the model called: `InvokesTools`. An unknown tool or a failing one becomes a
@@ -654,6 +778,7 @@ fn fake_response<A: Agent>(
             ..Step::default()
         }],
         structured: structured.or_else(|| schema.map(|_| serde_json::Map::new())),
+        conversation_id: None,
     })
 }
 

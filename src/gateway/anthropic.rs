@@ -221,7 +221,11 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
 
 /// `textSeparator()`: a blank line between text before and after a tool, unless one side has it.
 fn text_separator(before: &str, after: &str) -> &'static str {
-    if before.ends_with('\n') || after.starts_with('\n') { "" } else { "\n\n" }
+    if before.ends_with('\n') || after.starts_with('\n') {
+        ""
+    } else {
+        "\n\n"
+    }
 }
 
 fn is_provider_tool_result_block(kind: &str) -> bool {

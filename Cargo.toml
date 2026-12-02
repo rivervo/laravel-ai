@@ -9,7 +9,7 @@ repository = "https://github.com/rivervo/laravel-ai"
 readme = "README.md"
 keywords = ["laravel", "ai", "llm", "agents", "embeddings"]
 categories = ["web-programming", "api-bindings"]
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE.md", "CHANGELOG.md", "rustfmt.toml"]
+include = ["src/**", "database/migrations/**", "Cargo.toml", "README.md", "LICENSE.md", "CHANGELOG.md", "rustfmt.toml"]
 
 [features]
 ## Enables Laravel's SQLite driver. Applications usually enable their driver on `laravel-rust`

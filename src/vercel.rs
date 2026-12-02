@@ -45,7 +45,9 @@ fn map_event(event: &StreamEvent) -> Option<Value> {
         }
         StreamEventKind::TextEnd { message_id } => json!({ "type": "text-end", "id": message_id }),
         StreamEventKind::ReasoningStart { reasoning_id } => json!({ "type": "reasoning-start", "id": reasoning_id }),
-        StreamEventKind::ReasoningDelta { reasoning_id, delta, .. } => {
+        StreamEventKind::ReasoningDelta {
+            reasoning_id, delta, ..
+        } => {
             json!({ "type": "reasoning-delta", "id": reasoning_id, "delta": delta })
         }
         StreamEventKind::ReasoningEnd { reasoning_id, .. } => json!({ "type": "reasoning-end", "id": reasoning_id }),
@@ -176,7 +178,10 @@ pub(crate) fn event_stream(response: StreamableAgentResponse, message_id: Option
                         tracing_report(&error);
                     }
                     if !state.errored {
-                        state.part(json!({ "type": "error", "errorText": "An error occurred." }), &mut parts);
+                        state.part(
+                            json!({ "type": "error", "errorText": "An error occurred." }),
+                            &mut parts,
+                        );
                     }
                     for part in parts {
                         sse.send(Event::message(part.to_string())).await?;
@@ -202,7 +207,11 @@ pub(crate) fn event_stream(response: StreamableAgentResponse, message_id: Option
                         state.part(part, &mut parts);
                     }
                 }
-                StreamEventKind::StreamEnd { reason: end, usage: end_usage, .. } => {
+                StreamEventKind::StreamEnd {
+                    reason: end,
+                    usage: end_usage,
+                    ..
+                } => {
                     reason = Some(end.clone());
                     usage = usage.add(end_usage);
                 }
@@ -223,9 +232,11 @@ pub(crate) fn event_stream(response: StreamableAgentResponse, message_id: Option
             }
         }
         if state.started && !state.errored {
-            sse.send(Event::message(json!({ "type": "finish-step" }).to_string())).await?;
+            sse.send(Event::message(json!({ "type": "finish-step" }).to_string()))
+                .await?;
             if let Some(reason) = reason {
-                sse.send(Event::message(finish_part(&reason, &usage).to_string())).await?;
+                sse.send(Event::message(finish_part(&reason, &usage).to_string()))
+                    .await?;
             }
         }
         Ok(())

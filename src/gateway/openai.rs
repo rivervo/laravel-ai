@@ -186,7 +186,7 @@ pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super:
         let mut text_started = false;
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
-        let mut pending: Vec<(String, Option<String>, String, String, Option<Value>)> = Vec::new();
+        let mut pending: Vec<PendingCall> = Vec::new();
         let mut reasoning_items: Vec<Value> = Vec::new();
         let mut response_data = Value::Null;
 
@@ -362,6 +362,10 @@ pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super:
     .boxed()
 }
 
+/// A function call being streamed: its ID, call ID, name, arguments so far, and the reasoning
+/// item before it.
+type PendingCall = (String, Option<String>, String, String, Option<Value>);
+
 /// `response.{type}_call[_code].{status}`: a provider tool's progress.
 fn provider_tool_progress(kind: &str) -> Option<(String, String)> {
     let rest = kind.strip_prefix("response.")?;
@@ -370,10 +374,18 @@ fn provider_tool_progress(kind: &str) -> Option<(String, String)> {
         Some(tool) => (tool, true),
         None => (head, false),
     };
-    if !tool.ends_with("_call") || tool == "function_call" || !tool.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+    if !tool.ends_with("_call") || tool == "function_call" || !tool.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    {
         return None;
     }
-    Some((tool.to_owned(), if code { format!("code_{status}") } else { status.to_owned() }))
+    Some((
+        tool.to_owned(),
+        if code {
+            format!("code_{status}")
+        } else {
+            status.to_owned()
+        },
+    ))
 }
 
 /// `ParsesTextResponses::parseTextResponse`.

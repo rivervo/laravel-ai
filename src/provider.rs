@@ -21,4 +21,9 @@ impl ServiceProvider for AiServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
     }
+
+    fn register(&self, app: &mut laravel::container::Registrar) {
+        // The conversation tables, as PHP's package migration creates them.
+        app.migrations().add(laravel::db::migrations!("database/migrations"));
+    }
 }

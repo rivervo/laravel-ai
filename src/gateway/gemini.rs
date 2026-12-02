@@ -182,7 +182,9 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
 /// `appendStepText()`.
 fn append_step_text(step: &mut Map<String, Value>, kind: &str, text: &str, key: &str) {
     step.entry("type").or_insert_with(|| json!(kind));
-    let blocks = step.entry(key).or_insert_with(|| json!([{ "type": "text", "text": "" }]));
+    let blocks = step
+        .entry(key)
+        .or_insert_with(|| json!([{ "type": "text", "text": "" }]));
     if !blocks.is_array() || blocks.as_array().is_some_and(Vec::is_empty) {
         *blocks = json!([{ "type": "text", "text": "" }]);
     }

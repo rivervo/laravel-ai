@@ -82,3 +82,9 @@ impl AiState {
 pub(crate) fn state() -> AiState {
     crate::config::current().__state
 }
+
+/// Whether the agent is faked in the running application: `isFaked()`.
+pub(crate) fn is_faked<A: 'static>() -> bool {
+    laravel::context::Context::current().is_some()
+        && state().with(|state| state.agents.contains_key(&std::any::TypeId::of::<A>()))
+}

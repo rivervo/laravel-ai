@@ -227,7 +227,11 @@ impl StreamEvent {
         map.insert("invocation_id".into(), json!(self.invocation_id));
         let kind = self.event_type();
         let fields: Vec<(&str, Value)> = match &self.kind {
-            StreamEventKind::StreamStart { provider, model, metadata } => vec![
+            StreamEventKind::StreamStart {
+                provider,
+                model,
+                metadata,
+            } => vec![
                 ("type", json!(kind)),
                 ("provider", json!(provider)),
                 ("model", json!(model)),
@@ -250,7 +254,11 @@ impl StreamEvent {
                 ("reasoning_id", json!(reasoning_id)),
                 ("timestamp", json!(self.timestamp)),
             ],
-            StreamEventKind::ReasoningDelta { reasoning_id, delta, summary } => vec![
+            StreamEventKind::ReasoningDelta {
+                reasoning_id,
+                delta,
+                summary,
+            } => vec![
                 ("type", json!(kind)),
                 ("reasoning_id", json!(reasoning_id)),
                 ("delta", json!(delta)),
@@ -414,10 +422,12 @@ pub fn combine_reasoning(events: &[StreamEvent]) -> String {
 
 /// The usage of a stream: `StreamEnd::combineUsage()`, the sum of its `StreamEnd` usages.
 pub fn combine_usage(events: &[StreamEvent]) -> TextUsage {
-    events.iter().fold(TextUsage::default(), |usage, event| match &event.kind {
-        StreamEventKind::StreamEnd { usage: end, .. } => usage.add(end),
-        _ => usage,
-    })
+    events
+        .iter()
+        .fold(TextUsage::default(), |usage, event| match &event.kind {
+            StreamEventKind::StreamEnd { usage: end, .. } => usage.add(end),
+            _ => usage,
+        })
 }
 
 /// The citations of a stream, without duplicate URLs: `Citation::combine()`.
@@ -643,7 +653,8 @@ impl StreamableAgentResponse {
         let protocol = self.protocol.clone();
         match protocol {
             StreamProtocol::ServerSentEvents => {
-                let events = self.filter_map(|event| async move { event.ok().map(|event| Event::message(event.to_string())) });
+                let events =
+                    self.filter_map(|event| async move { event.ok().map(|event| Event::message(event.to_string())) });
                 EventStream::new(events)
                     .end_with(Event::message("[DONE]"))
                     .with_header("Cache-Control", "no-cache, no-transform")

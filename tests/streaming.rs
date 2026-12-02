@@ -13,7 +13,11 @@ use serde_json::json;
 fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs([("OPENAI_API_KEY", "sk-openai"), ("ANTHROPIC_API_KEY", "sk-anthropic"), ("GEMINI_API_KEY", "gemini-key")])
+        .with_envs([
+            ("OPENAI_API_KEY", "sk-openai"),
+            ("ANTHROPIC_API_KEY", "sk-anthropic"),
+            ("GEMINI_API_KEY", "gemini-key"),
+        ])
         .with_providers(|providers| {
             providers.add(AiServiceProvider);
         })
@@ -21,7 +25,9 @@ fn configure() -> ApplicationBuilder {
             routing.web(|route| {
                 route.get("/chat", async || SalesCoach.stream("Hello"));
                 route.get("/vercel", async || {
-                    SalesCoach.stream("Hello").map(|response| response.using_vercel_data_protocol(None))
+                    SalesCoach
+                        .stream("Hello")
+                        .map(|response| response.using_vercel_data_protocol(None))
                 });
             });
         })
@@ -47,7 +53,10 @@ impl Tool for Weather {
     }
 
     async fn handle(&self, request: Request) -> laravel::Result<String> {
-        Ok(format!("Sunny in {}", request.get("city").and_then(|city| city.as_str()).unwrap_or_default()))
+        Ok(format!(
+            "Sunny in {}",
+            request.get("city").and_then(|city| city.as_str()).unwrap_or_default()
+        ))
     }
 
     fn schema(&self, schema: &JsonSchema) -> Properties {
@@ -101,7 +110,9 @@ async fn an_agent_streams_its_answer(_app: Application) -> laravel::Result<()> {
     let events = laravel::event::fake();
     let http = client::fake().with(
         "api.openai.com/v1/responses",
-        client::response().header("content-type", "text/event-stream").body(text_stream("Close the deal.")),
+        client::response()
+            .header("content-type", "text/event-stream")
+            .body(text_stream("Close the deal.")),
     );
 
     let mut stream = SalesCoach.stream("Analyze this")?;
@@ -109,7 +120,10 @@ async fn an_agent_streams_its_answer(_app: Application) -> laravel::Result<()> {
     while let Some(event) = stream.next().await {
         types.push(event?.event_type());
     }
-    assert_eq!(types, ["stream_start", "text_start", "text_delta", "text_end", "stream_end"]);
+    assert_eq!(
+        types,
+        ["stream_start", "text_start", "text_delta", "text_end", "stream_end"]
+    );
 
     http.assert_sent(|request| request.data()["stream"] == json!(true));
     events.assert_dispatched::<StreamingAgent>();
@@ -134,8 +148,16 @@ async fn streamed_tool_calls_run_and_the_loop_continues(_app: Application) -> la
     let _http = client::fake().with(
         "api.openai.com/v1/responses",
         client::sequence()
-            .push(client::response().header("content-type", "text/event-stream").body(tool_step))
-            .push(client::response().header("content-type", "text/event-stream").body(text_stream("It is sunny."))),
+            .push(
+                client::response()
+                    .header("content-type", "text/event-stream")
+                    .body(tool_step),
+            )
+            .push(
+                client::response()
+                    .header("content-type", "text/event-stream")
+                    .body(text_stream("It is sunny.")),
+            ),
     );
 
     let response = Assistant.stream("Weather in Baku?")?.collect().await?;
@@ -143,8 +165,17 @@ async fn streamed_tool_calls_run_and_the_loop_continues(_app: Application) -> la
     assert_eq!(
         types,
         [
-            "stream_start", "tool_input_start", "tool_input_delta", "tool_input_delta", "tool_call", "tool_result",
-            "stream_start", "text_start", "text_delta", "text_end", "stream_end",
+            "stream_start",
+            "tool_input_start",
+            "tool_input_delta",
+            "tool_input_delta",
+            "tool_call",
+            "tool_result",
+            "stream_start",
+            "text_start",
+            "text_delta",
+            "text_end",
+            "stream_end",
         ]
     );
     assert_eq!(response.text, "It is sunny.");
@@ -166,7 +197,9 @@ async fn streamed_tool_calls_run_and_the_loop_continues(_app: Application) -> la
 async fn a_provider_error_event_fails_the_stream(_app: Application) -> laravel::Result<()> {
     let _http = client::fake().with(
         "api.openai.com/v1/responses",
-        client::response().body(sse(&[json!({ "type": "error", "error": { "code": "server_error", "message": "Boom" } })])),
+        client::response().body(sse(&[
+            json!({ "type": "error", "error": { "code": "server_error", "message": "Boom" } }),
+        ])),
     );
     let mut stream = SalesCoach.stream("Hi")?;
     let first = stream.next().await.expect("an event")?;
@@ -180,7 +213,11 @@ async fn a_provider_error_event_fails_the_stream(_app: Application) -> laravel::
 #[laravel::test(app = create)]
 async fn structured_agents_cannot_stream(_app: Application) {
     let error = Scorer.stream("Hi").unwrap_err();
-    assert!(error.to_string().contains("Streaming structured output is not currently supported."));
+    assert!(
+        error
+            .to_string()
+            .contains("Streaming structured output is not currently supported.")
+    );
 }
 
 #[laravel::test(app = create)]
@@ -214,9 +251,18 @@ async fn a_route_returns_server_sent_events(app: Application) {
 async fn the_vercel_protocol_maps_the_events(app: Application) {
     let _fake = SalesCoach::fake(["Hi there"]);
     let response = app.get("/vercel").await;
-    response.assert_ok().assert_header("x-vercel-ai-ui-message-stream", "v1");
+    response
+        .assert_ok()
+        .assert_header("x-vercel-ai-ui-message-stream", "v1");
     let body = response.text();
-    for part in ["\"type\":\"start\"", "\"type\":\"start-step\"", "\"type\":\"text-delta\"", "\"type\":\"finish-step\"", "\"finishReason\":\"stop\"", "data: [DONE]"] {
+    for part in [
+        "\"type\":\"start\"",
+        "\"type\":\"start-step\"",
+        "\"type\":\"text-delta\"",
+        "\"type\":\"finish-step\"",
+        "\"finishReason\":\"stop\"",
+        "data: [DONE]",
+    ] {
         assert!(body.contains(part), "{part} in {body}");
     }
 }
@@ -244,16 +290,34 @@ async fn anthropic_streams_text_thinking_and_tool_calls(_app: Application) -> la
     ]);
     let http = client::fake().with(
         "api.anthropic.com/v1/messages",
-        client::sequence().push(client::response().body(tool_step)).push(client::response().body(text_step)),
+        client::sequence()
+            .push(client::response().body(tool_step))
+            .push(client::response().body(text_step)),
     );
 
-    let response = Assistant.prompt("Weather?").provider("anthropic").stream()?.collect().await?;
+    let response = Assistant
+        .prompt("Weather?")
+        .provider("anthropic")
+        .stream()?
+        .collect()
+        .await?;
     let types: Vec<String> = response.events.iter().map(|event| event.event_type()).collect();
     assert_eq!(
         types,
         [
-            "stream_start", "reasoning_start", "reasoning_delta", "reasoning_end", "tool_input_start", "tool_input_delta",
-            "tool_call", "tool_result", "stream_start", "text_start", "text_delta", "text_end", "stream_end",
+            "stream_start",
+            "reasoning_start",
+            "reasoning_delta",
+            "reasoning_end",
+            "tool_input_start",
+            "tool_input_delta",
+            "tool_call",
+            "tool_result",
+            "stream_start",
+            "text_start",
+            "text_delta",
+            "text_end",
+            "stream_end",
         ]
     );
     assert_eq!(response.text, "Sunny.");
@@ -264,7 +328,8 @@ async fn anthropic_streams_text_thinking_and_tool_calls(_app: Application) -> la
     http.assert_sent(|request| {
         let data = request.data();
         data["stream"] == json!(true)
-            && data["messages"][1]["content"][0] == json!({ "type": "thinking", "thinking": "Need weather.", "signature": "sig" })
+            && data["messages"][1]["content"][0]
+                == json!({ "type": "thinking", "thinking": "Need weather.", "signature": "sig" })
     });
     Ok(())
 }
@@ -287,21 +352,41 @@ async fn gemini_streams_through_the_interactions_api(_app: Application) -> larav
     ]);
     let http = client::fake().with(
         "generativelanguage.googleapis.com/v1beta/interactions*",
-        client::sequence().push(client::response().body(tool_step)).push(client::response().body(text_step)),
+        client::sequence()
+            .push(client::response().body(tool_step))
+            .push(client::response().body(text_step)),
     );
 
-    let response = Assistant.prompt("Weather?").provider("gemini").stream()?.collect().await?;
+    let response = Assistant
+        .prompt("Weather?")
+        .provider("gemini")
+        .stream()?
+        .collect()
+        .await?;
     let types: Vec<String> = response.events.iter().map(|event| event.event_type()).collect();
     assert_eq!(
         types,
         [
-            "stream_start", "tool_input_start", "tool_input_delta", "tool_call", "tool_result", "stream_start",
-            "reasoning_start", "reasoning_delta", "reasoning_end", "text_start", "text_delta", "text_delta", "text_end",
+            "stream_start",
+            "tool_input_start",
+            "tool_input_delta",
+            "tool_call",
+            "tool_result",
+            "stream_start",
+            "reasoning_start",
+            "reasoning_delta",
+            "reasoning_end",
+            "text_start",
+            "text_delta",
+            "text_delta",
+            "text_end",
             "stream_end",
         ]
     );
     assert_eq!(response.text, "Sunny today.");
     assert_eq!(response.reasoning, "Thinking");
-    http.assert_sent(|request| request.url().contains("interactions?alt=sse") && request.data()["stream"] == json!(true));
+    http.assert_sent(|request| {
+        request.url().contains("interactions?alt=sse") && request.data()["stream"] == json!(true)
+    });
     Ok(())
 }
