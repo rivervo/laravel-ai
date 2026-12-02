@@ -200,10 +200,7 @@ async fn rate_limits_in_the_body_fail_over(_app: Application) {
 
     let error = Chatty.prompt("Hi").await.unwrap_err();
 
-    assert_eq!(
-        error.to_string(),
-        "Application rate limited by AI provider [openrouter]."
-    );
+    assert_eq!(error.to_string(), "OpenRouter Error: [429] Slow down.");
 }
 
 #[laravel::test(app = create)]

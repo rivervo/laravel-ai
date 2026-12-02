@@ -19,25 +19,24 @@ pub enum AiError {
         message: String,
     },
 
-    /// The provider rate limited the application: `RateLimitedException`.
-    #[error("Application rate limited by AI provider [{0}].")]
+    /// The provider rate limited the application: `RateLimitedException`, with its message.
+    /// [`AiError::rate_limited`] gives `forProvider()`'s.
+    #[error("{0}")]
     RateLimited(String),
 
-    /// The provider is overloaded: `ProviderOverloadedException`.
-    #[error("AI provider [{0}] is overloaded.")]
+    /// The provider is overloaded: `ProviderOverloadedException`, with its message.
+    /// [`AiError::provider_overloaded`] gives `forProvider()`'s.
+    #[error("{0}")]
     ProviderOverloaded(String),
 
-    /// Bedrock's service is overloaded or a model isn't ready: `ProviderOverloadedException`,
-    /// with the message `BedrockException` gives it.
-    #[error("AI provider [{0}] is overloaded or unavailable.")]
-    ProviderUnavailable(String),
-
-    /// The provider couldn't be reached: `ProviderConnectionException`.
-    #[error("Could not connect to AI provider [{0}].")]
+    /// The provider couldn't be reached: `ProviderConnectionException`, with its message.
+    /// [`AiError::provider_connection`] gives `forProvider()`'s.
+    #[error("{0}")]
     ProviderConnection(String),
 
-    /// The provider's account has no credits left: `InsufficientCreditsException`.
-    #[error("AI provider [{0}] has insufficient credits or quota.")]
+    /// The provider's account has no credits left: `InsufficientCreditsException`, with its
+    /// message. [`AiError::insufficient_credits`] gives `forProvider()`'s.
+    #[error("{0}")]
     InsufficientCredits(String),
 
     /// The model called a tool the agent doesn't have: `NoSuchToolException`.
@@ -61,6 +60,26 @@ pub enum AiError {
 }
 
 impl AiError {
+    /// `RateLimitedException::forProvider($provider)`.
+    pub fn rate_limited(provider: &str) -> Self {
+        Self::RateLimited(format!("Application rate limited by AI provider [{provider}]."))
+    }
+
+    /// `ProviderOverloadedException::forProvider($provider)`.
+    pub fn provider_overloaded(provider: &str) -> Self {
+        Self::ProviderOverloaded(format!("AI provider [{provider}] is overloaded."))
+    }
+
+    /// `ProviderConnectionException::forProvider($provider)`.
+    pub fn provider_connection(provider: &str) -> Self {
+        Self::ProviderConnection(format!("Could not connect to AI provider [{provider}]."))
+    }
+
+    /// `InsufficientCreditsException::forProvider($provider)`.
+    pub fn insufficient_credits(provider: &str) -> Self {
+        Self::InsufficientCredits(format!("AI provider [{provider}] has insufficient credits or quota."))
+    }
+
     /// Whether a prompt given several providers should try the next one after this error:
     /// `FailoverableException`.
     pub const fn is_failoverable(&self) -> bool {
@@ -68,7 +87,6 @@ impl AiError {
             self,
             Self::RateLimited(_)
                 | Self::ProviderOverloaded(_)
-                | Self::ProviderUnavailable(_)
                 | Self::ProviderConnection(_)
                 | Self::InsufficientCredits(_)
         )

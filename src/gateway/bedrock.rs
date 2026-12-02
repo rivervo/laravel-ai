@@ -221,15 +221,18 @@ fn service_error(
         .filter(|code| !code.is_empty());
 
     match code.as_deref() {
-        Some("ThrottlingException") => return AiError::RateLimited(provider.to_owned()).into(),
+        Some("ThrottlingException") => return AiError::rate_limited(provider).into(),
         Some(
             "ServiceUnavailableException"
             | "ModelNotReadyException"
             | "ModelTimeoutException"
             | "ModelStreamErrorException"
             | "InternalServerException",
-        ) => return AiError::ProviderUnavailable(provider.to_owned()).into(),
-        Some("ServiceQuotaExceededException") => return AiError::InsufficientCredits(provider.to_owned()).into(),
+        ) => {
+            return AiError::ProviderOverloaded(format!("AI provider [{provider}] is overloaded or unavailable."))
+                .into();
+        }
+        Some("ServiceQuotaExceededException") => return AiError::insufficient_credits(provider).into(),
         _ => {}
     }
 
@@ -290,7 +293,7 @@ fn to_ai_error(error: laravel::Error, provider: &str) -> laravel::Error {
             .iter()
             .any(|pattern| message.contains(pattern))
         {
-            return AiError::InsufficientCredits(provider.to_owned()).into();
+            return AiError::insufficient_credits(provider).into();
         }
     }
     error

@@ -151,3 +151,19 @@ async fn embeddings_are_faked_and_queued(_app: Application) -> laravel::Result<(
     Embeddings::assert_queued(|prompt| prompt.contains("queued"));
     Ok(())
 }
+
+#[laravel::test(app = create)]
+async fn a_model_needs_dimensions_unless_the_provider_picks_them(_app: Application) {
+    let _http = laravel::http::client::fake().with("*", serde_json::json!({}));
+
+    let error = Embeddings::for_inputs(["Napa"])
+        .provider("openai")
+        .model("text-embedding-3-large")
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Dimensions must be provided when model is specified."
+    );
+}

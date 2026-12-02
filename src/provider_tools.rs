@@ -326,6 +326,35 @@ impl ToolSearch {
     }
 }
 
+/// `toolsSupportedBy()`: drops the provider tools the provider doesn't support, and turns an
+/// unsupported [`ToolSearch`] into the tools it defers.
+pub(crate) fn supported_by(provider: &Provider, mut tools: Tools) -> Tools {
+    let driver = provider.driver();
+    let supports = |tool: &ProviderTool| match tool {
+        ProviderTool::CodeExecution(_) => {
+            matches!(driver, "groq" | "anthropic" | "gemini" | "azure" | "openai" | "xai")
+        }
+        ProviderTool::FileSearch(_) => matches!(driver, "xai" | "openai" | "azure" | "gemini"),
+        ProviderTool::ToolSearch(_) => matches!(driver, "azure" | "anthropic" | "openai"),
+        ProviderTool::WebFetch(_) => matches!(driver, "anthropic" | "openrouter" | "gemini"),
+        ProviderTool::WebSearch(_) => {
+            matches!(
+                driver,
+                "groq" | "gemini" | "anthropic" | "azure" | "openai" | "openrouter" | "xai"
+            )
+        }
+    };
+    let provider_tools = std::mem::take(&mut tools.provider_tools);
+    for tool in provider_tools {
+        if supports(&tool) {
+            tools.provider_tools.push(tool);
+        } else if let ProviderTool::ToolSearch(search) = tool {
+            tools.tools.extend(search.tools.tools);
+        }
+    }
+    tools
+}
+
 fn unsupported(provider: &Provider, what: &str) -> laravel::Error {
     AiError::Unsupported(format!("Provider [{}] does not support {what}.", provider.name())).into()
 }

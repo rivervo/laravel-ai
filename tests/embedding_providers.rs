@@ -70,6 +70,7 @@ async fn voyage_multimodal_embeddings(_app: Application) -> laravel::Result<()> 
     ])
     .provider("voyageai")
     .model("voyage-multimodal-3.5")
+    .dimensions(1024)
     .await?;
 
     assert_eq!(response.embeddings, vec![vec![1.0], vec![2.0]]);

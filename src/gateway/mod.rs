@@ -410,13 +410,13 @@ fn error_for(handling: &ErrorHandling, provider: &str, status: u16, text: &str) 
         };
     }
     if is_insufficient_credits(status, &body) {
-        return AiError::InsufficientCredits(provider.to_owned());
+        return AiError::insufficient_credits(provider);
     }
     if status == 429 {
-        return AiError::RateLimited(provider.to_owned());
+        return AiError::rate_limited(provider);
     }
     if handling.overloaded_status_codes.contains(&status) {
-        return AiError::ProviderOverloaded(provider.to_owned());
+        return AiError::provider_overloaded(provider);
     }
     if let Some(message) = body["error"]["message"].as_str() {
         let message = message.to_lowercase();
@@ -425,7 +425,7 @@ fn error_for(handling: &ErrorHandling, provider: &str, status: u16, text: &str) 
             .iter()
             .any(|pattern| message.contains(pattern))
         {
-            return AiError::InsufficientCredits(provider.to_owned());
+            return AiError::insufficient_credits(provider);
         }
     }
 
@@ -447,7 +447,7 @@ fn truncate(text: &str) -> String {
 
 fn connection_error(provider: &str, error: ClientError) -> laravel::Error {
     match error {
-        ClientError::Connection(_) => AiError::ProviderConnection(provider.to_owned()).into(),
+        ClientError::Connection(_) => AiError::provider_connection(provider).into(),
         other => other.into(),
     }
 }

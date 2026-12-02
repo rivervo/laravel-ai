@@ -389,14 +389,21 @@ impl Embeddings {
         with_failover(self.providers.clone(), default, |provider, model| {
             let pending = self.clone();
             async move {
+                // `embeddings()`: a model given without dimensions needs a provider that picks them.
+                let dimensions = match (&model, pending.dimensions) {
+                    (Some(_), None) if matches!(provider.driver(), "openai-compatible" | "ollama") => 0,
+                    (Some(_), None) => {
+                        let error =
+                            AiError::InvalidArgument("Dimensions must be provided when model is specified.".into());
+                        return Err((error.into(), String::new()));
+                    }
+                    (_, Some(dimensions)) if dimensions > 0 => dimensions,
+                    _ => provider.default_embeddings_dimensions(),
+                };
                 let model = model.unwrap_or_else(|| provider.default_embeddings_model());
                 let model = provider
                     .required_model("embeddings", model)
                     .map_err(|error| (error, String::new()))?;
-                let dimensions = pending
-                    .dimensions
-                    .filter(|dimensions| *dimensions > 0)
-                    .unwrap_or_else(|| provider.default_embeddings_dimensions());
                 let options = pending.provider_options.resolve(&provider);
                 let headers = headers_of(&pending.headers.resolve(&provider));
                 let result = if pending.should_cache_individually() {

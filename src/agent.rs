@@ -656,6 +656,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
+    let tools = crate::provider_tools::supported_by(&provider, tools);
     crate::provider_tools::definitions(&provider, &tools)?;
     let max_steps = agent.max_steps().map_or_else(
         || {
@@ -1186,6 +1187,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
+    let tools = crate::provider_tools::supported_by(&provider, tools);
     crate::provider_tools::definitions(&provider, &tools)?;
     let max_steps = agent.max_steps().map_or_else(
         || {

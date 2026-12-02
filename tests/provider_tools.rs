@@ -152,14 +152,15 @@ impl Agent for Fetcher {
 }
 
 #[laravel::test(app = create)]
-async fn unsupported_provider_tools_fail(_app: Application) {
-    let _http = client::fake().with("*", text_reply());
+async fn unsupported_provider_tools_are_left_out(_app: Application) -> laravel::Result<()> {
+    let http = client::fake().with("*", text_reply());
 
-    let error = Fetcher.prompt("Fetch it").await.unwrap_err();
+    Fetcher.prompt("Fetch it").await?;
 
-    assert_eq!(error.to_string(), "Provider [openai] does not support web fetch.");
+    http.assert_sent(|request| request.data().get("tools").is_none_or(|tools| tools == &json!([])));
     assert_eq!(
         ToolSearch::new(Tools::new(), Some("fuzzy")).unwrap_err().to_string(),
         "Invalid tool search strategy [fuzzy]. Supported strategies: regex, bm25."
     );
+    Ok(())
 }

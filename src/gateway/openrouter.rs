@@ -182,7 +182,7 @@ fn usage(data: &Value) -> TextUsage {
 }
 
 /// `validateTextResponse()`: errors in the body, rate limits and overloads failing over.
-fn validate(data: &Value, provider: &str) -> laravel::Result<()> {
+fn validate(data: &Value, _provider: &str) -> laravel::Result<()> {
     if !completions::is_empty(data) && data["error"].is_null() {
         return Ok(());
     }
@@ -200,7 +200,7 @@ fn validate(data: &Value, provider: &str) -> laravel::Result<()> {
     );
     let code = error["code"].as_u64().filter(|_| error["code"].is_u64());
     if code == Some(429) {
-        return Err(AiError::RateLimited(provider.to_owned()).into());
+        return Err(AiError::RateLimited(message).into());
     }
     if code.is_some_and(|code| {
         DEFAULT_ERROR_HANDLING
@@ -208,7 +208,7 @@ fn validate(data: &Value, provider: &str) -> laravel::Result<()> {
             .iter()
             .any(|status| u64::from(*status) == code)
     }) {
-        return Err(AiError::ProviderOverloaded(provider.to_owned()).into());
+        return Err(AiError::ProviderOverloaded(message).into());
     }
     Err(AiError::Provider(message).into())
 }
