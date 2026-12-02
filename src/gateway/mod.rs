@@ -106,7 +106,7 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
     use futures_util::StreamExt;
 
     match request.provider.driver() {
-        "openai" => return openai::stream_step(request, invocation_id),
+        "openai" | "azure" => return openai::stream_step(request, invocation_id),
         "anthropic" => return anthropic::stream_step(request, invocation_id),
         "gemini" => return gemini::stream_step(request, invocation_id),
         driver => {
@@ -200,7 +200,7 @@ pub(crate) async fn send_stream(
 /// Generates one step with the provider's driver.
 pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result<StepResponse> {
     match request.provider.driver() {
-        "openai" => openai::generate_text_step(request).await,
+        "openai" | "azure" => openai::generate_text_step(request).await,
         "anthropic" => anthropic::generate_text_step(request).await,
         "gemini" => gemini::generate_text_step(request).await,
         driver if chat::flavor(driver).is_some() => {
@@ -221,7 +221,7 @@ pub(crate) async fn generate_embeddings(
     headers: &[(String, String)],
 ) -> laravel::Result<crate::embeddings::EmbeddingsResponse> {
     match provider.driver() {
-        "openai" => {
+        "openai" | "azure" => {
             openai::generate_embeddings(provider, model, inputs, dimensions, timeout, provider_options, headers).await
         }
         "gemini" => {

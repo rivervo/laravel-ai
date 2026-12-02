@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 4] = ["openai", "anthropic", "gemini", "openai-compatible"];
+const TEXT_DRIVERS: [&str; 5] = ["openai", "anthropic", "gemini", "openai-compatible", "azure"];
 
 impl Provider {
     /// The provider of this name in `ai.providers`. An unconfigured name is a provider whose
@@ -228,6 +228,9 @@ impl Provider {
 
     /// The default image model: `defaultImageModel()`.
     pub fn default_image_model(&self) -> String {
+        if self.driver() == "azure" {
+            return self.model_option("image_deployment").unwrap_or_else(|| "gpt-image-2.5-flare".to_owned());
+        }
         self.model_option("models.image.default").unwrap_or_else(|| {
             match self.driver() {
                 "gemini" => "gemini-3.1-flash-image",
@@ -293,6 +296,9 @@ impl Provider {
 
     /// The model agents use by default: `models.text.default`, or the driver's default.
     pub fn default_text_model(&self) -> String {
+        if self.driver() == "azure" {
+            return self.model_option("deployment").unwrap_or_else(|| "gpt-6.2-sol".to_owned());
+        }
         self.model_option("models.text.default").unwrap_or_else(|| {
             match self.driver() {
                 "openai-compatible" => "",
@@ -306,6 +312,9 @@ impl Provider {
 
     /// The cheapest model: `models.text.cheapest`, or the driver's cheapest.
     pub fn cheapest_text_model(&self) -> String {
+        if self.driver() == "azure" {
+            return self.model_option("deployment").unwrap_or_else(|| "gpt-6-luna".to_owned());
+        }
         self.model_option("models.text.cheapest").unwrap_or_else(|| {
             if self.driver() == "openai-compatible" {
                 return self.default_text_model();
@@ -321,6 +330,9 @@ impl Provider {
 
     /// The smartest model: `models.text.smartest`, or the driver's smartest.
     pub fn smartest_text_model(&self) -> String {
+        if self.driver() == "azure" {
+            return self.model_option("deployment").unwrap_or_else(|| "gpt-6.2-astra".to_owned());
+        }
         self.model_option("models.text.smartest").unwrap_or_else(|| {
             if self.driver() == "openai-compatible" {
                 return self.default_text_model();
@@ -336,6 +348,9 @@ impl Provider {
 
     /// The embeddings model: `models.embeddings.default`, or the driver's default.
     pub fn default_embeddings_model(&self) -> String {
+        if self.driver() == "azure" {
+            return self.model_option("embedding_deployment").unwrap_or_else(|| "text-embedding-3-small".to_owned());
+        }
         self.model_option("models.embeddings.default").unwrap_or_else(|| {
             match self.driver() {
                 "openai-compatible" => "",

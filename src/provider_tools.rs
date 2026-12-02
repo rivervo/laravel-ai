@@ -400,6 +400,17 @@ pub(crate) fn definitions(provider: &Provider, tools: &Tools) -> laravel::Result
     let mut mapped = Vec::new();
     for tool in &tools.provider_tools {
         let options = tool.provider_options().clone();
+        // Azure maps its tools as OpenAI does, without file search filters.
+        let driver = if driver == "azure" {
+            if let ProviderTool::FileSearch(search) = tool
+                && !search.filters.is_empty()
+            {
+                return Err(AiError::InvalidArgument("Azure OpenAI does not support file search metadata filters.".into()).into());
+            }
+            "openai"
+        } else {
+            driver
+        };
         let value = match (driver, tool) {
             (_, ProviderTool::ToolSearch(search)) => {
                 if search.tools.is_empty() {

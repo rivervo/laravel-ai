@@ -601,7 +601,7 @@ async fn upload(provider: &Provider, file: &File) -> laravel::Result<StoredFileR
         }
         _ => {
             let mut options = Map::new();
-            options.insert("purpose".into(), json!("user_data"));
+            options.insert("purpose".into(), json!(if provider.driver() == "azure" { "assistants" } else { "user_data" }));
             for (key, value) in &file.provider_options {
                 options.insert(key.clone(), value.clone());
             }
@@ -710,7 +710,7 @@ fn file_provider(name: Option<&str>) -> laravel::Result<Provider> {
     let config = config::current();
     let name = name.map_or_else(|| config.default.clone(), str::to_owned);
     let provider = Provider::named(&config, &name);
-    if matches!(provider.driver(), "openai" | "anthropic" | "gemini") {
+    if matches!(provider.driver(), "openai" | "azure" | "anthropic" | "gemini") {
         Ok(provider)
     } else {
         Err(AiError::Unsupported(format!(

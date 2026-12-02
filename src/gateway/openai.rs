@@ -22,6 +22,16 @@ fn base_url(provider: &Provider) -> String {
 
 pub(crate) fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
     let key = provider.config().key.clone().unwrap_or_default();
+    if provider.driver() == "azure" {
+        // `CreatesAzureOpenAiClient::client()`.
+        let base = provider.config().url.clone().unwrap_or_default();
+        return client(
+            provider,
+            &format!("{}/openai/v1", base.trim_end_matches('/')),
+            vec![("api-key".into(), key)],
+            timeout,
+        );
+    }
     client(
         provider,
         &base_url(provider),
@@ -131,6 +141,24 @@ fn body(request: &StepRequest) -> Value {
     let tools: Vec<Value> = tool_definitions(&request.tools)
         .into_iter()
         .map(|tool| {
+            if request.provider.driver() == "azure" {
+                // `AzureOpenAiGateway::mapTool()`: no strict flag, parameters only with a schema.
+                let mut definition = json!({ "type": "function", "name": tool.name, "description": tool.description });
+                if tool.description.is_empty() {
+                    definition.as_object_mut().map(|definition| definition.remove("description"));
+                }
+                if let Some(schema) = tool.schema {
+                    definition["parameters"] = json!({
+                        "type": "object",
+                        "properties": schema.get("properties").cloned().unwrap_or_else(|| json!({})),
+                        "required": schema.get("required").cloned().unwrap_or_else(|| json!([])),
+                    });
+                }
+                if tool.defer {
+                    definition["defer_loading"] = json!(true);
+                }
+                return definition;
+            }
             let schema = tool.schema.unwrap_or_else(|| json!({}));
             let mut definition = json!({
                 "type": "function",
@@ -597,13 +625,17 @@ pub(crate) async fn generate_image(
     let model = prompt.model.as_str();
     let mut options = prompt.provider_options.clone();
     let has_attachments = !prompt.attachments.is_empty();
+    if provider.driver() == "azure" && has_attachments {
+        return Err(crate::error::AiError::Unsupported("Azure OpenAI does not support image editing.".into()).into());
+    }
     if !has_attachments && options.contains_key("mask") {
         return Err(crate::error::AiError::InvalidArgument(
             "An image mask can only be used when editing an attached image.".into(),
         )
         .into());
     }
-    let gpt_image = model.starts_with("gpt-image") || model.starts_with("chatgpt-image");
+    // Azure always asks for low moderation and never for a response format.
+    let gpt_image = provider.driver() == "azure" || model.starts_with("gpt-image") || model.starts_with("chatgpt-image");
     // `defaultImageOptions()`.
     let size = prompt.size.as_deref().map(|size| match size {
         "1:1" => "1024x1024",

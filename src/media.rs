@@ -966,7 +966,7 @@ async fn image(
         fake_image(provider, model, &prompt)
     } else {
         match provider.driver() {
-            "openai" => crate::gateway::openai::generate_image(provider, &prompt, headers).await,
+            "openai" | "azure" => crate::gateway::openai::generate_image(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_image(provider, &prompt, headers).await,
             _ => Err(unsupported(provider, "image generation")),
         }

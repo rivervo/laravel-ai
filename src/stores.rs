@@ -702,7 +702,7 @@ fn store_provider(name: Option<&str>) -> laravel::Result<Provider> {
     let config = config::current();
     let name = name.map_or_else(|| config.default.clone(), str::to_owned);
     let provider = Provider::named(&config, &name);
-    if matches!(provider.driver(), "openai" | "gemini") {
+    if matches!(provider.driver(), "openai" | "azure" | "gemini") {
         Ok(provider)
     } else {
         Err(AiError::Unsupported(format!(
