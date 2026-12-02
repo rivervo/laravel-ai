@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -1659,12 +1659,13 @@ dependencies = [
 
 [[package]]
 name = "laravel-mcp"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "931cc991d193d1b9ba84902b092037268baab29f200ac16d92f774f3b7285972"
+checksum = "26cb4afbbb52cc48fd529ad16afcd2dfedb482661213ed20a9538529f4ff45f5"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
+ "getrandom 0.4.3",
  "hex",
  "indexmap",
  "laravel-rust",
@@ -1673,8 +1674,10 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha1",
  "sha2 0.11.3",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

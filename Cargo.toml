@@ -1,10 +1,10 @@
 [package]
 name = "laravel-ai"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Agents, tools, structured output, streaming and embeddings for Laravel Rust: a port of Laravel AI."
+description = "Agents, tools, streaming, conversations, every provider, media, embeddings and MCP tools for Laravel Rust: a port of Laravel AI."
 repository = "https://github.com/rivervo/laravel-ai"
 readme = "README.md"
 keywords = ["laravel", "ai", "llm", "agents", "embeddings"]
