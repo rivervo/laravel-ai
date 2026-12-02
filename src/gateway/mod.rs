@@ -39,6 +39,28 @@ pub(crate) struct StepRequest {
     pub timeout: u64,
 }
 
+/// Inlines the attachments' content as the provider's gateway reads it.
+pub(crate) async fn inline_attachments(messages: &mut [Message], driver: &str) -> laravel::Result<()> {
+    {
+        for message in messages.iter_mut() {
+            if let Message::User { attachments, .. } = message {
+                for file in attachments.iter_mut() {
+                    let remote = match driver {
+                        "gemini" => true,
+                        "anthropic" => {
+                            file.kind == crate::files::FileKind::Document
+                                && file.mime_type(None).is_some_and(|mime| mime != "application/pdf")
+                        }
+                        _ => false,
+                    };
+                    *file = file.inlined(remote).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl StepRequest {
     /// The JSON schema of a tool's arguments, or `None` when it takes none.
     pub(crate) fn tool_schema(properties: Properties, strict: bool) -> Option<Value> {

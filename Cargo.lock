@@ -1603,6 +1603,7 @@ name = "laravel-ai"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "base64 0.22.1",
  "futures-util",
  "inventory",
  "laravel-rust",

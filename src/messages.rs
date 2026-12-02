@@ -50,6 +50,8 @@ pub enum Message {
     User {
         /// Its text.
         content: String,
+        /// Its attachments: images, documents, audio or video.
+        attachments: Vec<crate::files::File>,
     },
     /// A message from the assistant.
     Assistant {
@@ -89,6 +91,15 @@ impl Message {
     pub fn user(content: impl Into<String>) -> Self {
         Self::User {
             content: content.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A message from the user with attachments: `new UserMessage($content, $attachments)`.
+    pub fn user_with(content: impl Into<String>, attachments: Vec<crate::files::File>) -> Self {
+        Self::User {
+            content: content.into(),
+            attachments,
         }
     }
 
@@ -114,7 +125,7 @@ impl Message {
     /// The message's text, or `None` for tool results.
     pub fn content(&self) -> Option<&str> {
         match self {
-            Self::User { content } | Self::Assistant { content, .. } => Some(content),
+            Self::User { content, .. } | Self::Assistant { content, .. } => Some(content),
             Self::ToolResult { .. } => None,
         }
     }

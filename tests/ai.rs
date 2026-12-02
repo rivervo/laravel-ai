@@ -187,7 +187,7 @@ async fn anthropic_uses_the_messages_api(_app: Application) -> laravel::Result<(
             && request.has_header("anthropic-version", "2023-06-01")
             && data["system"] == "You are a sales coach."
             && data["max_tokens"] == 64_000
-            && data["messages"][0] == json!({ "role": "user", "content": "Hi" })
+            && data["messages"][0] == json!({ "role": "user", "content": [{ "type": "text", "text": "Hi" }] })
     });
     Ok(())
 }

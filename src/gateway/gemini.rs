@@ -25,17 +25,37 @@ fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingR
     client(provider, &url, headers, timeout)
 }
 
+/// `MapsAttachments::mapAttachment()`, for a file whose content was inlined, remote files too.
+fn attachment(file: &crate::files::File) -> Value {
+    use crate::files::{FileKind, FileSource};
+    let (kind, default_mime) = match file.kind {
+        FileKind::Image => ("image", "image/png"),
+        FileKind::Document => ("document", "application/octet-stream"),
+        FileKind::Audio => ("audio", "audio/mp3"),
+        FileKind::Video => ("video", "video/mp4"),
+    };
+    match &file.source {
+        FileSource::Provider { id } => json!({ "type": kind, "uri": id }),
+        _ => json!({
+            "type": kind,
+            "mime_type": file.mime.as_deref().unwrap_or(default_mime),
+            "data": file.base64().unwrap_or_default(),
+        }),
+    }
+}
+
 fn input(request: &StepRequest) -> Vec<Value> {
     let mut input = Vec::new();
     for message in &request.messages {
         match message {
-            Message::User { content } => {
-                let content = if content.is_empty() {
-                    json!([])
+            Message::User { content, attachments } => {
+                let mut parts = if content.is_empty() {
+                    Vec::new()
                 } else {
-                    json!([{ "type": "text", "text": content }])
+                    vec![json!({ "type": "text", "text": content })]
                 };
-                input.push(json!({ "type": "user_input", "content": content }));
+                parts.extend(attachments.iter().map(attachment));
+                input.push(json!({ "type": "user_input", "content": parts }));
             }
             Message::Assistant {
                 content,

@@ -12,6 +12,7 @@ pub mod data;
 mod embeddings;
 mod error;
 pub mod events;
+pub mod files;
 mod gateway;
 mod lab;
 pub mod messages;

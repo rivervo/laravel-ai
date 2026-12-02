@@ -269,13 +269,15 @@ pub(crate) async fn store_user_message(
     participant: Option<&Participant>,
     agent: &str,
     content: &str,
+    attachments: &[crate::files::File],
 ) -> laravel::Result<String> {
     let id = laravel::str::uuid7().to_string();
+    let attachments = Value::Array(attachments.iter().map(crate::files::File::to_array).collect()).to_string();
     messages()
         .insert(
             message_row(&id, conversation_id, participant, agent, "user")
                 .set("content", content.to_owned())
-                .set("attachments", "[]".to_owned())
+                .set("attachments", attachments)
                 .set("steps", "[]".to_owned())
                 .set("usage", "[]".to_owned())
                 .set("meta", "[]".to_owned())
@@ -410,17 +412,32 @@ pub(crate) async fn store_assistant_message(
 /// `getLatestConversationMessages()`: the newest `limit` messages, oldest first, with each
 /// assistant turn as its steps' messages and tool results.
 pub(crate) async fn latest_messages(conversation_id: &str, limit: usize) -> laravel::Result<Vec<Message>> {
-    let rows: Vec<(String, String, String, String, String)> = messages()
+    let rows: Vec<(String, String, String, String, String, String)> = messages()
         .filter(col("conversation_id").eq(conversation_id.to_owned()))
         .order_by(col("id").desc())
         .limit(limit as u64)
-        .select([col("role"), col("content"), col("steps"), col("meta"), col("status")])
+        .select([
+            col("role"),
+            col("content"),
+            col("steps"),
+            col("meta"),
+            col("status"),
+            col("attachments"),
+        ])
         .get()
         .await?;
     let mut result = Vec::new();
-    for (role, content, steps, meta, status) in rows.into_iter().rev() {
+    for (role, content, steps, meta, status, attachments) in rows.into_iter().rev() {
         if role == "user" {
-            result.push(Message::user(content));
+            // `rehydrateAttachments()`.
+            let attachments: Vec<crate::files::File> = serde_json::from_str::<Value>(&attachments)
+                .ok()
+                .and_then(|attachments| attachments.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(crate::files::File::from_array)
+                .collect();
+            result.push(Message::user_with(content, attachments));
             continue;
         }
         let provider = serde_json::from_str::<Value>(&meta)
@@ -491,6 +508,7 @@ pub(crate) struct Turn {
     pub(crate) pending_id: Option<String>,
     pub(crate) participant: Option<Participant>,
     pub(crate) remembers: bool,
+    pub(crate) attachments: Vec<crate::files::File>,
 }
 
 /// The turn to record afterwards: `RememberConversation::handle()`'s pending conversation ID.
@@ -499,6 +517,7 @@ pub(crate) fn turn_for(state: Option<&ConversationState>) -> Option<Turn> {
     let current = state.current();
     let participant = state.participant();
     Some(Turn {
+        attachments: Vec::new(),
         remembers: participant.is_some() || current.is_some(),
         pending_id: current.is_none().then(|| laravel::str::uuid7().to_string()),
         participant,
@@ -626,7 +645,7 @@ pub(crate) async fn remember_parts(
         state.set_id(id);
     }
     let conversation_id = state.current().expect("a conversation");
-    store_user_message(&conversation_id, participant, agent, prompt).await?;
+    store_user_message(&conversation_id, participant, agent, prompt, &turn.attachments).await?;
     store_assistant_message(
         &conversation_id,
         participant,

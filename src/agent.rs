@@ -148,6 +148,7 @@ pub trait Agent: Send + Sync + 'static {
             providers: None,
             invocation_id: None,
             decisions: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -217,9 +218,16 @@ pub struct PendingPrompt<'a, A: Agent> {
     providers: Option<Vec<(String, Option<String>)>>,
     invocation_id: Option<String>,
     decisions: Option<crate::approvals::Decisions>,
+    attachments: Vec<crate::files::File>,
 }
 
 impl<A: Agent> PendingPrompt<'_, A> {
+    /// Images, documents, audio or video sent with the prompt: `prompt($prompt, $attachments)`.
+    pub fn attachments(mut self, attachments: impl IntoIterator<Item = crate::files::File>) -> Self {
+        self.attachments.extend(attachments);
+        self
+    }
+
     /// The providers to fail over between, with optional models: `prompt(provider: [...])`.
     pub fn providers<P: Into<String>>(mut self, providers: impl IntoIterator<Item = (P, Option<String>)>) -> Self {
         self.providers = Some(
@@ -332,6 +340,7 @@ impl<A: Agent> PendingPrompt<'_, A> {
             providers: None,
             invocation_id: Some(invocation_id.to_owned()),
             decisions: self.decisions.clone(),
+            attachments: self.attachments.clone(),
         }
     }
 
@@ -510,7 +519,11 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     };
     let schema = agent.schema(&JsonSchema);
 
-    let (history, turn) = crate::conversations::begin(agent.conversation(), agent.max_conversation_messages()).await?;
+    let (history, mut turn) =
+        crate::conversations::begin(agent.conversation(), agent.max_conversation_messages()).await?;
+    if let Some(turn) = turn.as_mut() {
+        turn.attachments = pending.attachments.clone();
+    }
     let agent_class = agent_name.clone();
     let resuming = decisions.is_some();
     let remember = async |response: &mut AgentResponse,
@@ -596,8 +609,9 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
                 return Ok(response);
             }
         }
-        None => messages.push(Message::user(pending.prompt.clone())),
+        None => messages.push(Message::user_with(pending.prompt.clone(), pending.attachments.clone())),
     }
+    gateway::inline_attachments(&mut messages, provider.driver()).await?;
 
     for step_number in 0..max_steps {
         let request = StepRequest {
@@ -855,7 +869,10 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         timeout,
     };
     let meta = Meta::new(provider.name(), &model);
-    let turn = crate::conversations::turn_for(agent.conversation());
+    let mut turn = crate::conversations::turn_for(agent.conversation());
+    if let Some(turn) = turn.as_mut() {
+        turn.attachments = pending.attachments.clone();
+    }
     let state = agent.conversation().cloned();
     let max_messages = agent.max_conversation_messages();
     let conversation_shown = turn.as_ref().filter(|turn| turn.remembers).and_then(|turn| {
@@ -999,6 +1016,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let id = invocation_id.clone();
     let stream_meta = meta.clone();
     let decisions = pending.decisions.clone();
+    let attachments = pending.attachments.clone();
     let events = async_stream::try_stream! {
         events::dispatch(crate::events::StreamingAgent { invocation_id: id.clone(), prompt: prompt.clone() }).await?;
         let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
@@ -1038,8 +1056,9 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                     return;
                 }
             }
-            None => messages.push(Message::user(prompt_text.clone())),
+            None => messages.push(Message::user_with(prompt_text.clone(), attachments.clone())),
         }
+        gateway::inline_attachments(&mut messages, base.provider.driver()).await?;
 
         for step_number in 0..max_steps {
             let is_final_step = step_number + 1 >= max_steps;

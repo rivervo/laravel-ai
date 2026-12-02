@@ -30,6 +30,41 @@ fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingR
     )
 }
 
+/// `MapsAttachments::mapAttachments()`, for a file whose local or stored content was inlined.
+fn attachment(file: &crate::files::File) -> Value {
+    use crate::files::{FileKind, FileSource};
+    let data_url = |mime: &str| format!("data:{mime};base64,{}", file.base64().unwrap_or_default());
+    let mut part = match (&file.kind, &file.source) {
+        (FileKind::Image, FileSource::Provider { id }) => json!({ "type": "input_image", "file_id": id }),
+        (FileKind::Image, FileSource::Remote { url }) => json!({ "type": "input_image", "image_url": url }),
+        (FileKind::Image, _) => {
+            json!({ "type": "input_image", "image_url": data_url(file.mime.as_deref().unwrap_or("image/png")) })
+        }
+        (_, FileSource::Provider { id }) => json!({ "type": "input_file", "file_id": id }),
+        (_, FileSource::Remote { url }) => {
+            let mut part = json!({ "type": "input_file", "file_url": url });
+            if let Some(name) = &file.name {
+                part["filename"] = json!(name);
+            }
+            part
+        }
+        (_, _) => {
+            let mime = file.mime.as_deref().unwrap_or("application/octet-stream");
+            json!({
+                "type": "input_file",
+                "file_data": data_url(mime),
+                "filename": file.name.clone().unwrap_or_else(|| crate::files::fallback_filename(file.mime.as_deref())),
+            })
+        }
+    };
+    for (key, value) in &file.provider_options {
+        if part.get(key).is_none() {
+            part[key] = value.clone();
+        }
+    }
+    part
+}
+
 /// The `input` items: `MapsMessages::mapMessagesToInput`.
 fn input(request: &StepRequest) -> Vec<Value> {
     let mut input = Vec::new();
@@ -38,8 +73,10 @@ fn input(request: &StepRequest) -> Vec<Value> {
     }
     for message in &request.messages {
         match message {
-            Message::User { content } => {
-                input.push(json!({ "role": "user", "content": [{ "type": "input_text", "text": content }] }));
+            Message::User { content, attachments } => {
+                let mut parts = vec![json!({ "type": "input_text", "text": content })];
+                parts.extend(attachments.iter().map(attachment));
+                input.push(json!({ "role": "user", "content": parts }));
             }
             Message::Assistant {
                 content,

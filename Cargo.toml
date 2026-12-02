@@ -23,6 +23,7 @@ mysql = ["laravel-rust/database-mysql"]
 [dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database"] }
 async-stream = "0.3"
+base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 inventory = "0.3"
 rand = "0.9"

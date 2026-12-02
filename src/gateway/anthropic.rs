@@ -73,11 +73,62 @@ fn supports_sampling(model: &str) -> bool {
     }
 }
 
+/// `MapsAttachments::mapAttachments()`, for a file whose local or stored content was inlined.
+fn attachment(file: &crate::files::File) -> Value {
+    use base64::Engine;
+
+    use crate::files::{FileKind, FileSource};
+    let mut part = match (&file.kind, &file.source) {
+        (FileKind::Image, FileSource::Provider { id }) => {
+            json!({ "type": "image", "source": { "type": "file", "file_id": id } })
+        }
+        (FileKind::Image, FileSource::Remote { url }) => {
+            json!({ "type": "image", "source": { "type": "url", "url": url } })
+        }
+        (FileKind::Image, _) => json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": file.mime, "data": file.base64().unwrap_or_default() },
+        }),
+        (_, FileSource::Provider { id }) => json!({ "type": "document", "source": { "type": "file", "file_id": id } }),
+        (_, FileSource::Remote { url }) => json!({ "type": "document", "source": { "type": "url", "url": url } }),
+        (_, _) => {
+            // `documentSource()`: PDFs as base64, text as plain text.
+            let data = file.base64().unwrap_or_default();
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap_or_default();
+            if file.mime.as_deref() == Some("application/pdf") || raw.starts_with(b"%PDF-") {
+                json!({ "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": data } })
+            } else {
+                json!({
+                    "type": "document",
+                    "source": { "type": "text", "media_type": "text/plain", "data": String::from_utf8_lossy(&raw) },
+                })
+            }
+        }
+    };
+    if part["type"] == "document"
+        && let Some(name) = file.name.as_ref().filter(|name| !name.is_empty())
+    {
+        part["title"] = json!(name);
+    }
+    for (key, value) in &file.provider_options {
+        if part.get(key).is_none() {
+            part[key] = value.clone();
+        }
+    }
+    part
+}
+
 fn messages(request: &StepRequest) -> Vec<Value> {
     let mut mapped = Vec::new();
     for message in &request.messages {
         match message {
-            Message::User { content } => mapped.push(json!({ "role": "user", "content": content })),
+            Message::User { content, attachments } => {
+                let mut parts: Vec<Value> = attachments.iter().map(attachment).collect();
+                parts.push(json!({ "type": "text", "text": content }));
+                mapped.push(json!({ "role": "user", "content": parts }));
+            }
             Message::Assistant {
                 content,
                 tool_calls,
