@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 5] = ["openai", "anthropic", "gemini", "openai-compatible", "azure"];
+const TEXT_DRIVERS: [&str; 6] = ["openai", "anthropic", "gemini", "openai-compatible", "azure", "xai"];
 
 impl Provider {
     /// The provider of this name in `ai.providers`. An unconfigured name is a provider whose
@@ -233,6 +233,7 @@ impl Provider {
         }
         self.model_option("models.image.default").unwrap_or_else(|| {
             match self.driver() {
+                "xai" => "grok-imagine-image-2.0",
                 "gemini" => "gemini-3.1-flash-image",
                 _ => "gpt-image-2.5-flare",
             }
@@ -301,6 +302,7 @@ impl Provider {
         }
         self.model_option("models.text.default").unwrap_or_else(|| {
             match self.driver() {
+                "xai" => "grok-4.7",
                 "openai-compatible" => "",
                 "anthropic" => "claude-sonnet-5-5",
                 "gemini" => "gemini-4-hydrogen",
@@ -320,6 +322,7 @@ impl Provider {
                 return self.default_text_model();
             }
             match self.driver() {
+                "xai" => "grok-4.20-non-reasoning",
                 "anthropic" => "claude-haiku-5-5",
                 "gemini" => "gemini-3.1-flash-lite",
                 _ => "gpt-6-luna",
@@ -338,6 +341,7 @@ impl Provider {
                 return self.default_text_model();
             }
             match self.driver() {
+                "xai" => "grok-4.7",
                 "anthropic" => "claude-fable-5-2",
                 "gemini" => "gemini-4-carbon",
                 _ => "gpt-6.2-astra",

@@ -412,6 +412,36 @@ pub(crate) fn definitions(provider: &Provider, tools: &Tools) -> laravel::Result
             driver
         };
         let value = match (driver, tool) {
+            ("xai", ProviderTool::CodeExecution(_)) => {
+                let mut definition = Map::new();
+                definition.insert("type".into(), json!("code_interpreter"));
+                definition.extend(options);
+                Value::Object(definition)
+            }
+            ("xai", ProviderTool::FileSearch(search)) => {
+                if !search.filters.is_empty() {
+                    return Err(AiError::InvalidArgument("xAI does not support file search metadata filters.".into()).into());
+                }
+                let mut defaults = Map::new();
+                if !search.stores.is_empty() {
+                    defaults.insert("vector_store_ids".into(), json!(search.stores));
+                }
+                let mut definition = Map::new();
+                definition.insert("type".into(), json!("file_search"));
+                definition.extend(plus(defaults, options));
+                Value::Object(definition)
+            }
+            ("xai", ProviderTool::WebSearch(search)) => {
+                let mut defaults = Map::new();
+                if !search.allowed_domains.is_empty() {
+                    defaults.insert("allowed_domains".into(), json!(search.allowed_domains));
+                }
+                let mut definition = Map::new();
+                definition.insert("type".into(), json!("web_search"));
+                definition.extend(plus(defaults, options));
+                Value::Object(definition)
+            }
+            ("xai", ProviderTool::ToolSearch(_)) => return Err(unsupported(provider, "the [ToolSearch] tool")),
             (_, ProviderTool::ToolSearch(search)) => {
                 if search.tools.is_empty() {
                     continue;

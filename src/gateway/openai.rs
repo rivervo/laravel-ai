@@ -17,7 +17,71 @@ fn base_url(provider: &Provider) -> String {
         .config()
         .url
         .clone()
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned())
+        .unwrap_or_else(|| {
+            if provider.driver() == "xai" { "https://api.x.ai/v1" } else { "https://api.openai.com/v1" }.to_owned()
+        })
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// xAI's `MapsAttachments::mapAttachments()`.
+fn xai_attachment(file: &crate::files::File) -> Value {
+    use crate::files::{FileKind, FileSource};
+    let data_url = |mime: &str| format!("data:{mime};base64,{}", file.base64().unwrap_or_default());
+    match (&file.kind, &file.source) {
+        (FileKind::Image, FileSource::Remote { url }) => json!({ "type": "input_image", "image_url": url }),
+        (FileKind::Image, _) => json!({ "type": "input_image", "image_url": data_url(file.mime.as_deref().unwrap_or("image/png")) }),
+        (_, FileSource::Provider { id }) => {
+            let mut part = json!({ "type": "input_file", "file_id": id });
+            if let Some(name) = &file.name {
+                part["filename"] = json!(name);
+            }
+            part
+        }
+        (_, FileSource::Remote { url }) => {
+            let mut part = json!({ "type": "input_file", "file_url": url });
+            if let Some(name) = &file.name {
+                part["filename"] = json!(name);
+            }
+            part
+        }
+        (_, _) => json!({
+            "type": "input_file",
+            "file_data": data_url(file.mime.as_deref().unwrap_or("application/octet-stream")),
+            "filename": file.name.clone().unwrap_or_else(|| crate::files::fallback_filename(file.mime.as_deref())),
+        }),
+    }
+}
+
+/// xAI's `mapAssistantMessage()`: reasoning items, then the calls they led to.
+fn xai_assistant(content: &str, tool_calls: &[ToolCall], input: &mut Vec<Value>) {
+    let call_item = |call: &ToolCall| {
+        json!({
+            "id": call.id,
+            "call_id": call.result_id,
+            "type": "function_call",
+            "name": call.name,
+            "arguments": if call.arguments.is_empty() { "{}".to_owned() } else { Value::Object(call.arguments.clone()).to_string() },
+        })
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for call in tool_calls {
+        if let Some(reasoning) = call.reasoning_id.as_deref()
+            && !seen.contains(&reasoning)
+        {
+            seen.push(reasoning);
+            input.push(json!({ "type": "reasoning", "id": reasoning, "summary": call.reasoning_summary.clone().unwrap_or_else(|| json!([])) }));
+            for same in tool_calls.iter().filter(|other| other.reasoning_id.as_deref() == Some(reasoning)) {
+                input.push(call_item(same));
+            }
+        }
+    }
+    for call in tool_calls.iter().filter(|call| call.reasoning_id.is_none()) {
+        input.push(call_item(call));
+    }
+    if !content.is_empty() {
+        input.push(json!({ "role": "assistant", "content": [{ "type": "output_text", "text": content }] }));
+    }
 }
 
 pub(crate) fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
@@ -85,6 +149,11 @@ fn input(request: &StepRequest) -> Vec<Value> {
         match message {
             Message::User { content, attachments } => {
                 let mut parts = vec![json!({ "type": "input_text", "text": content })];
+                if request.provider.driver() == "xai" {
+                    parts.extend(attachments.iter().map(xai_attachment));
+                    input.push(json!({ "role": "user", "content": parts }));
+                    continue;
+                }
                 parts.extend(attachments.iter().map(attachment));
                 input.push(json!({ "role": "user", "content": parts }));
             }
@@ -94,6 +163,10 @@ fn input(request: &StepRequest) -> Vec<Value> {
                 replay_blocks,
                 replay_blocks_provider,
             } => {
+                if request.provider.driver() == "xai" {
+                    xai_assistant(content, tool_calls, &mut input);
+                    continue;
+                }
                 if !replay_blocks.is_empty() && replay_blocks_provider.as_deref() == Some("openai") {
                     input.extend(replay_blocks.iter().cloned());
                     continue;
@@ -228,7 +301,8 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
             .post("responses")
             .json(&body)
     })
-    .await?;
+    .await
+    .map_err(|error| if request.provider.driver() == "xai" { xai_error(error, request.provider.name()) } else { error })?;
     let data = json_body(&response)?;
     Ok(parse(&data, request))
 }
@@ -246,7 +320,8 @@ pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super:
         let response = super::send_stream(request.provider.name(), &DEFAULT_ERROR_HANDLING, || {
             self::request(&request.provider, request.timeout).post("responses").json(&body)
         })
-        .await?;
+        .await
+        .map_err(|error| if request.provider.driver() == "xai" { xai_error(error, request.provider.name()) } else { error })?;
         let provider = request.provider.name().to_owned();
         let event = |kind| StreamEvent::new(kind).with_invocation_id(invocation_id.clone());
 
@@ -622,6 +697,46 @@ pub(crate) async fn generate_image(
 ) -> laravel::Result<crate::media::ImageResponse> {
     use crate::media::{GeneratedImage, ImageResponse, ImageUsage};
 
+    if provider.driver() == "xai" {
+        // `XaiImageGateway::generateImage()`.
+        let mut body = prompt.provider_options.clone();
+        body.insert("model".into(), json!(prompt.model));
+        body.insert("prompt".into(), json!(prompt.prompt));
+        body.insert("response_format".into(), json!("b64_json"));
+        if let Some(size) = prompt.size.as_deref().filter(|size| !size.is_empty()) {
+            body.insert("aspect_ratio".into(), json!(size));
+        }
+        let resolution = match prompt.quality.as_deref() {
+            Some("low" | "1K") => Some("1k"),
+            Some("medium" | "2K" | "high" | "4K") => Some("2k"),
+            _ => None,
+        };
+        if let Some(resolution) = resolution {
+            body.insert("resolution".into(), json!(resolution));
+        }
+        let response = send(provider.name(), &DEFAULT_ERROR_HANDLING, || {
+            with_headers(request(provider, prompt.timeout.unwrap_or(120)), &headers)
+                .post("images/generations")
+                .json(&body)
+        })
+        .await
+        .map_err(|error| xai_error(error, provider.name()))?;
+        let data = json_body(&response)?;
+        return Ok(ImageResponse {
+            images: data["data"]
+                .as_array()
+                .map(|images| {
+                    images
+                        .iter()
+                        .map(|image| GeneratedImage::new(image["b64_json"].as_str().unwrap_or_default(), Some("image/jpeg")))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            usage: ImageUsage::default(),
+            meta: Meta::new(provider.name(), &prompt.model),
+        });
+    }
+
     let model = prompt.model.as_str();
     let mut options = prompt.provider_options.clone();
     let has_attachments = !prompt.attachments.is_empty();
@@ -899,4 +1014,23 @@ pub(crate) async fn generate_transcription(
         },
         meta: Meta::new(provider.name(), &model),
     })
+}
+
+/// `HandlesXaiErrors::isInvalidApiKey()`: xAI also answers a wrong key with `400` and an
+/// `Incorrect API key` error.
+pub(crate) fn xai_error(error: laravel::Error, provider: &str) -> laravel::Error {
+    if let Some(crate::error::AiError::Provider(message)) = error.downcast_ref::<crate::error::AiError>()
+        && let Some(body) = message.strip_prefix("HTTP request returned status code 400: ")
+        && serde_json::from_str::<Value>(body.trim_end_matches(" (truncated...)"))
+            .ok()
+            .and_then(|body| body["error"].as_str().map(|error| error.starts_with("Incorrect API key")))
+            .unwrap_or_else(|| body.contains("\"error\":\"Incorrect API key"))
+    {
+        return crate::error::AiError::InvalidApiKey {
+            provider: provider.to_owned(),
+            message: message.clone(),
+        }
+        .into();
+    }
+    error
 }
