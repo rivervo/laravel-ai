@@ -84,9 +84,14 @@ pub(crate) trait DynTool: Send + Sync {
     fn schema(&self, schema: &JsonSchema) -> Properties;
     fn strict(&self) -> bool;
     fn needs_approval(&self, request: &Request) -> Option<crate::approvals::Approval>;
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 impl<T: Tool> DynTool for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn needs_approval(&self, request: &Request) -> Option<crate::approvals::Approval> {
         Tool::needs_approval(self, request)
     }
@@ -147,6 +152,18 @@ impl Tools {
 
     pub(crate) fn extend(&mut self, other: &Self) {
         self.tools.extend(other.tools.iter().cloned());
+    }
+
+    /// `LoadSkill::mergeInto()`: merges skills into a `LoadSkill` the tools have, and reports
+    /// whether there was one.
+    pub(crate) fn merge_skills(&mut self, sources: &[crate::skills::SkillSource]) -> bool {
+        for tool in &mut self.tools {
+            if let Some(load) = tool.as_any().downcast_ref::<crate::skills::LoadSkill>() {
+                *tool = Arc::new(load.with_skills(sources.to_vec()));
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn find(&self, name: &str) -> Option<Arc<dyn DynTool>> {

@@ -24,6 +24,7 @@ pub mod queued;
 pub mod reranking;
 mod responses;
 pub mod schema;
+pub mod skills;
 pub mod stored_files;
 pub mod stores;
 pub mod stream;

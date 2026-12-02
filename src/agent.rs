@@ -117,6 +117,11 @@ pub trait Agent: Send + Sync + 'static {
         60
     }
 
+    /// Skills the agent may load: `HasSkills::skills()`. They become a `LoadSkill` tool.
+    fn skills(&self) -> Vec<crate::skills::SkillSource> {
+        Vec::new()
+    }
+
     /// Middleware around each generation step: `HasMiddleware::middleware()`.
     fn middleware(&self) -> Vec<std::sync::Arc<dyn crate::middleware::StepMiddleware>> {
         Vec::new()
@@ -578,6 +583,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
 
     let mut tools = Tools::new();
     agent.tools(&mut tools);
+    crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
     let max_steps = agent.max_steps().map_or_else(
         || {
             let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
@@ -1023,6 +1029,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
 
     let mut tools = Tools::new();
     agent.tools(&mut tools);
+    crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
     let max_steps = agent.max_steps().map_or_else(
         || {
             let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
