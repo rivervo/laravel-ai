@@ -6,6 +6,7 @@
 mod agent;
 pub mod approvals;
 pub mod broadcasting;
+pub mod classification;
 mod config;
 pub mod conversations;
 pub mod data;
@@ -31,6 +32,7 @@ pub mod untrusted_url;
 mod vercel;
 
 pub use crate::agent::{Agent, AgentFake, AnonymousAgent, PendingPrompt, agent, agent_name};
+pub use crate::classification::Classification;
 pub use crate::config::{AiConfig, ProviderConfig, RemoteFiles};
 pub use crate::conversations::{ConversationState, Participant, RemembersConversations};
 pub use crate::embeddings::{Embeddings, EmbeddingsFake, EmbeddingsResponse};

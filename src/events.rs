@@ -525,6 +525,49 @@ pub struct RerankingFailed {
     pub error: String,
 }
 
+/// A state is about to be classified: `Classifying`.
+#[derive(Debug, Clone, Event)]
+pub struct Classifying {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: crate::classification::ClassificationPrompt,
+}
+
+/// A state was classified: `Classified`.
+#[derive(Debug, Clone, Event)]
+pub struct Classified {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: crate::classification::ClassificationPrompt,
+    /// The answers.
+    pub response: crate::classification::ClassificationResponse,
+}
+
+/// Classification failed: `ClassificationFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct ClassificationFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// The prompt.
+    pub prompt: crate::classification::ClassificationPrompt,
+    /// The error's message.
+    pub error: String,
+}
+
 /// Dispatches inside an application; outside one there are no listeners.
 pub(crate) async fn dispatch<E: Send + Sync + 'static>(event: E) -> laravel::Result<()> {
     if laravel::context::Context::current().is_none() {
