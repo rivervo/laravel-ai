@@ -2,6 +2,7 @@
 
 pub(crate) mod anthropic;
 pub(crate) mod chat;
+pub(crate) mod cohere;
 pub(crate) mod elevenlabs;
 pub(crate) mod embedding_providers;
 pub(crate) mod gemini;
@@ -109,6 +110,7 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
 
     match request.provider.driver() {
         "openai" | "azure" | "xai" => return openai::stream_step(request, invocation_id),
+        "cohere" => return cohere::stream_step(request, invocation_id),
         "anthropic" => return anthropic::stream_step(request, invocation_id),
         "gemini" => return gemini::stream_step(request, invocation_id),
         driver => {
@@ -203,6 +205,7 @@ pub(crate) async fn send_stream(
 pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result<StepResponse> {
     match request.provider.driver() {
         "openai" | "azure" | "xai" => openai::generate_text_step(request).await,
+        "cohere" => cohere::generate_text_step(request).await,
         "anthropic" => anthropic::generate_text_step(request).await,
         "gemini" => gemini::generate_text_step(request).await,
         driver if chat::flavor(driver).is_some() => {
