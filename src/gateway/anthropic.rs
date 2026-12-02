@@ -254,7 +254,30 @@ fn body(request: &StepRequest) -> Value {
             body.insert(key.clone(), value.clone());
         }
     }
+    apply_prompt_cache_breakpoints(&mut body, request);
     Value::Object(body)
+}
+
+/// `applyPromptCacheBreakpoints()`: `cache_control` on the last system block and on the last
+/// tool that isn't deferred.
+fn apply_prompt_cache_breakpoints(body: &mut Map<String, Value>, request: &StepRequest) {
+    let cache_control = |ttl: &Option<String>| match ttl {
+        Some(ttl) if !ttl.is_empty() => json!({ "type": "ephemeral", "ttl": ttl }),
+        _ => json!({ "type": "ephemeral" }),
+    };
+    if let (Some(system), Some(cache)) = (body.get_mut("system"), &request.options.cache_instructions) {
+        if let Value::String(text) = system {
+            *system = json!([{ "type": "text", "text": text }]);
+        }
+        if let Some(last) = system.as_array_mut().and_then(|blocks| blocks.last_mut()) {
+            last["cache_control"] = cache_control(&cache.ttl);
+        }
+    }
+    if let (Some(Value::Array(tools)), Some(cache)) = (body.get_mut("tools"), &request.options.cache_tool_definitions)
+        && let Some(last) = tools.iter_mut().rev().find(|tool| tool["defer_loading"] != json!(true))
+    {
+        last["cache_control"] = cache_control(&cache.ttl);
+    }
 }
 
 /// Generates one step: `AnthropicGateway::generateTextStep`.
@@ -943,6 +966,32 @@ fn resolve_tool_choice(structured: bool, has_tools: bool, request: &StepRequest)
 
 /// `resolveToolChoice()`'s refusal: Anthropic can't force a tool while thinking.
 pub(crate) fn validate(request: &StepRequest) -> laravel::Result<()> {
+    let options = &request.options;
+    crate::prompt_cache::ensure_valid_order(
+        options.cache_instructions.as_ref(),
+        options.cache_tool_definitions.as_ref(),
+    )?;
+    let automatic_ttl = options
+        .provider_options
+        .as_ref()
+        .and_then(|options| options.get("cache_control"))
+        .and_then(|cache| cache.get("ttl"))
+        .and_then(Value::as_str);
+    if automatic_ttl == Some("1h")
+        && (options
+            .cache_instructions
+            .as_ref()
+            .is_some_and(|cache| cache.ttl.as_deref() != Some("1h"))
+            || options
+                .cache_tool_definitions
+                .as_ref()
+                .is_some_and(|cache| cache.ttl.as_deref() != Some("1h")))
+    {
+        return Err(crate::error::AiError::InvalidArgument(
+            "A one-hour automatic cache requires all explicit cache breakpoints to also use a one-hour TTL.".into(),
+        )
+        .into());
+    }
     if thinking(request)
         && request
             .options

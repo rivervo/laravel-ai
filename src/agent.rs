@@ -172,6 +172,16 @@ pub trait Agent: Send + Sync + 'static {
         false
     }
 
+    /// A cache breakpoint after the instructions: the `#[CacheInstructions]` attribute.
+    fn cache_instructions(&self) -> Option<crate::prompt_cache::CacheInstructions> {
+        None
+    }
+
+    /// A cache breakpoint after the tool definitions: the `#[CacheToolDefinitions]` attribute.
+    fn cache_tool_definitions(&self) -> Option<crate::prompt_cache::CacheToolDefinitions> {
+        None
+    }
+
     /// The token limit: the `#[MaxTokens]` attribute.
     fn max_tokens(&self) -> Option<u32> {
         None
@@ -550,6 +560,8 @@ fn step_options<A: Agent>(agent: &A, provider: &Provider, step_number: u32) -> T
         provider_options: (!options.is_empty()).then_some(options),
         strict: agent.strict(),
         tool_choice,
+        cache_instructions: agent.cache_instructions(),
+        cache_tool_definitions: agent.cache_tool_definitions(),
     }
 }
 

@@ -683,6 +683,27 @@ async fn step_parameters(request: &StepRequest, is_final_step: bool) -> laravel:
             }
         }
     }
+
+    let options = &request.options;
+    crate::prompt_cache::ensure_valid_order(
+        options.cache_instructions.as_ref(),
+        options.cache_tool_definitions.as_ref(),
+    )?;
+    let cache_point = |ttl: &Option<String>| match ttl {
+        Some(ttl) => json!({ "cachePoint": { "type": "default", "ttl": ttl } }),
+        None => json!({ "cachePoint": { "type": "default" } }),
+    };
+    if let (Some(Value::Array(system)), Some(cache)) = (parameters.get_mut("system"), &options.cache_instructions) {
+        system.push(cache_point(&cache.ttl));
+    }
+    if let (Some(Value::Array(tools)), Some(cache)) = (
+        parameters
+            .get_mut("toolConfig")
+            .and_then(|config| config.get_mut("tools")),
+        &options.cache_tool_definitions,
+    ) {
+        tools.push(cache_point(&cache.ttl));
+    }
     Ok(parameters)
 }
 

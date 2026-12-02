@@ -146,7 +146,31 @@ async fn body(request: &StepRequest) -> laravel::Result<Map<String, Value>> {
         );
     }
     completions::apply_options(&mut body, &request.options, "max_tokens");
+    apply_prompt_cache_breakpoints(&mut body, request);
     Ok(body)
+}
+
+/// `applyPromptCacheBreakpoints()`: `cache_control` on the system message's last part.
+fn apply_prompt_cache_breakpoints(body: &mut Map<String, Value>, request: &StepRequest) {
+    let Some(cache) = &request.options.cache_instructions else {
+        return;
+    };
+    let Some(system) = body
+        .get_mut("messages")
+        .and_then(|messages| messages.get_mut(0))
+        .filter(|message| message["role"] == "system")
+    else {
+        return;
+    };
+    if let Value::String(text) = &system["content"] {
+        system["content"] = json!([{ "type": "text", "text": text }]);
+    }
+    if let Some(last) = system["content"].as_array_mut().and_then(|parts| parts.last_mut()) {
+        last["cache_control"] = match &cache.ttl {
+            Some(ttl) if !ttl.is_empty() => json!({ "type": "ephemeral", "ttl": ttl }),
+            _ => json!({ "type": "ephemeral" }),
+        };
+    }
 }
 
 /// `extractUsage()`: with prompt cache writes.

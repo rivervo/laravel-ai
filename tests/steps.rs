@@ -435,3 +435,73 @@ async fn a_failing_tool_is_reported_to_the_model(_app: Application) -> laravel::
     events.assert_not_dispatched::<laravel_ai::events::ToolInvoked>();
     Ok(())
 }
+
+struct Cached {
+    instructions: Option<laravel_ai::CacheInstructions>,
+    tools: Option<laravel_ai::CacheToolDefinitions>,
+}
+
+impl Agent for Cached {
+    fn instructions(&self) -> String {
+        "Long instructions.".into()
+    }
+
+    fn tools(&self, tools: &mut Tools) {
+        tools.add(Weather);
+    }
+
+    fn cache_instructions(&self) -> Option<laravel_ai::CacheInstructions> {
+        self.instructions.clone()
+    }
+
+    fn cache_tool_definitions(&self) -> Option<laravel_ai::CacheToolDefinitions> {
+        self.tools.clone()
+    }
+}
+
+#[laravel::test(app = create)]
+async fn anthropic_marks_cache_breakpoints(_app: Application) -> laravel::Result<()> {
+    let http = client::fake().with(
+        "api.anthropic.com/v1/messages",
+        json!({ "content": [{ "type": "text", "text": "Ok." }], "stop_reason": "end_turn", "usage": { "input_tokens": 1, "output_tokens": 1 } }),
+    );
+
+    Cached {
+        instructions: Some(laravel_ai::CacheInstructions::ttl("1h")),
+        tools: Some(laravel_ai::CacheToolDefinitions::ttl("1h")),
+    }
+    .prompt("Hi")
+    .provider("anthropic")
+    .await?;
+
+    let data = http.sent()[0].data();
+    assert_eq!(
+        data["system"],
+        json!([{ "type": "text", "text": "Long instructions.", "cache_control": { "type": "ephemeral", "ttl": "1h" } }])
+    );
+    assert_eq!(
+        data["tools"][0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_one_hour_instructions_cache_needs_a_one_hour_tools_cache(_app: Application) {
+    let http = client::fake().with("api.anthropic.com/v1/messages", json!({}));
+
+    let error = Cached {
+        instructions: Some(laravel_ai::CacheInstructions::ttl("1h")),
+        tools: Some(laravel_ai::CacheToolDefinitions::new()),
+    }
+    .prompt("Hi")
+    .provider("anthropic")
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "A one-hour instructions cache requires the tool definitions cache to also use a one-hour TTL."
+    );
+    assert!(http.sent().is_empty());
+}

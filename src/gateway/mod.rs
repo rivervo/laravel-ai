@@ -38,6 +38,8 @@ pub(crate) struct TextGenerationOptions {
     pub provider_options: Option<Map<String, Value>>,
     pub strict: bool,
     pub tool_choice: Option<crate::tool_choice::ToolChoice>,
+    pub cache_instructions: Option<crate::prompt_cache::CacheInstructions>,
+    pub cache_tool_definitions: Option<crate::prompt_cache::CacheToolDefinitions>,
 }
 
 /// What a gateway sends for one step.
