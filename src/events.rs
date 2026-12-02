@@ -302,6 +302,54 @@ pub struct ProviderFailedOver {
     pub error: String,
 }
 
+/// A file is about to be uploaded to a provider: `StoringFile`.
+#[derive(Debug, Clone, Event)]
+pub struct StoringFile {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The file.
+    pub file: crate::files::File,
+}
+
+/// A file was uploaded to a provider: `FileStored`.
+#[derive(Debug, Clone, Event)]
+pub struct FileStored {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The file.
+    pub file: crate::files::File,
+    /// The provider's answer.
+    pub response: crate::stored_files::StoredFileResponse,
+}
+
+/// Uploading a file to a provider failed: `StoringFileFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct StoringFileFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The file.
+    pub file: crate::files::File,
+    /// The error's message.
+    pub error: String,
+}
+
+/// A file was deleted from a provider: `FileDeleted`.
+#[derive(Debug, Clone, Event)]
+pub struct FileDeleted {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The file's ID.
+    pub file_id: String,
+}
+
 /// Dispatches inside an application; outside one there are no listeners.
 pub(crate) async fn dispatch<E: Send + Sync + 'static>(event: E) -> laravel::Result<()> {
     if laravel::context::Context::current().is_none() {

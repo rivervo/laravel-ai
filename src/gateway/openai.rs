@@ -20,7 +20,7 @@ fn base_url(provider: &Provider) -> String {
         .unwrap_or_else(|| "https://api.openai.com/v1".to_owned())
 }
 
-fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
+pub(crate) fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
     let key = provider.config().key.clone().unwrap_or_default();
     client(
         provider,

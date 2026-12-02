@@ -66,6 +66,9 @@ pub struct File {
     /// Options merged into the provider's part: `withProviderOptions()`.
     #[serde(default)]
     pub provider_options: Map<String, Value>,
+    /// Headers sent when the file is uploaded to a provider: `withHeaders()`.
+    #[serde(default)]
+    pub headers: Map<String, Value>,
 }
 
 macro_rules! constructors {
@@ -151,6 +154,76 @@ impl File {
             mime: mime.map(str::to_owned),
             name: None,
             provider_options: Map::new(),
+            headers: Map::new(),
+        }
+    }
+
+    /// Headers sent when the file is uploaded to a provider: `withHeaders()`.
+    #[must_use]
+    pub fn with_headers(mut self, headers: Map<String, Value>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// The file's name: the given one, or the last part of its path or URL: `name()`.
+    pub fn file_name(&self) -> Option<String> {
+        if let Some(name) = &self.name {
+            return Some(name.clone());
+        }
+        let path = match &self.source {
+            FileSource::Local { path } | FileSource::Stored { path, .. } => path.as_str(),
+            FileSource::Remote { url } => url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .splitn(4, '/')
+                .nth(3)
+                .unwrap_or_default(),
+            _ => return None,
+        };
+        Some(path.rsplit('/').next().unwrap_or_default().to_owned())
+    }
+
+    /// Uploads the file to a provider: `put()`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the provider can't store files or the upload fails.
+    pub async fn put(
+        &self,
+        mime: Option<&str>,
+        name: Option<&str>,
+        provider: Option<&str>,
+    ) -> laravel::Result<crate::stored_files::StoredFileResponse> {
+        let mime = mime.map(str::to_owned).or_else(|| self.mime.clone());
+        let name = name.map(str::to_owned).or_else(|| self.file_name());
+        crate::stored_files::Files::put(self.clone(), mime.as_deref(), name.as_deref(), provider).await
+    }
+
+    /// The provider's record of a provider file: `get()`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a file that isn't a provider file, or when the request fails.
+    pub async fn get(&self, provider: Option<&str>) -> laravel::Result<crate::stored_files::FileResponse> {
+        crate::stored_files::Files::get(self.provider_id()?, provider).await
+    }
+
+    /// Deletes a provider file: `delete()`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a file that isn't a provider file, or when the request fails.
+    pub async fn delete(&self, provider: Option<&str>) -> laravel::Result<()> {
+        crate::stored_files::Files::delete(self.provider_id()?, provider).await
+    }
+
+    fn provider_id(&self) -> laravel::Result<&str> {
+        match &self.source {
+            FileSource::Provider { id } => Ok(id),
+            _ => Err(
+                crate::error::AiError::Unsupported("Only provider files can be retrieved or deleted.".into()).into(),
+            ),
         }
     }
 
@@ -254,6 +327,7 @@ impl File {
             mime,
             name: self.name.clone(),
             provider_options: self.provider_options.clone(),
+            headers: self.headers.clone(),
         })
     }
 
@@ -389,6 +463,7 @@ impl File {
             mime: text("mime"),
             name: text("name"),
             provider_options: Map::new(),
+            headers: Map::new(),
         })
     }
 }

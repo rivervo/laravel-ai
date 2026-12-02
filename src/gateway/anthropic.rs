@@ -13,7 +13,7 @@ use crate::schema::ObjectSchema;
 
 const STRUCTURED_TOOL: &str = "output_structured_data";
 
-fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
+pub(crate) fn request(provider: &Provider, timeout: u64) -> laravel::http::client::PendingRequest {
     let config = provider.config();
     let url = config
         .url
