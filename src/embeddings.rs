@@ -786,8 +786,35 @@ async fn embeddings(
     }
 }
 
-/// `validateEmbeddingInputs()`: only Gemini's multimodal models take files.
+/// `validateEmbeddingInputs()`: only Gemini's and VoyageAI's multimodal models take files.
 fn validate_inputs(provider: &Provider, inputs: &[EmbeddingInput], model: &str) -> laravel::Result<()> {
+    if provider.driver() == "voyageai" {
+        for input in inputs {
+            let EmbeddingInput::File(file) = input else { continue };
+            match (&file.kind, &file.source) {
+                (FileKind::Image, source) if !matches!(source, FileSource::Provider { .. }) => {
+                    if !matches!(model, "voyage-multimodal-3.5" | "voyage-multimodal-3") {
+                        return Err(AiError::InvalidArgument(format!(
+                            "Model [{model}] does not support Voyage AI image embeddings. Use [voyage-multimodal-3.5] or [voyage-multimodal-3]."
+                        ))
+                        .into());
+                    }
+                }
+                (FileKind::Video, _) => {
+                    if model != "voyage-multimodal-3.5" {
+                        return Err(AiError::InvalidArgument(format!(
+                            "Model [{model}] does not support Voyage AI video embeddings. Use [voyage-multimodal-3.5]."
+                        ))
+                        .into());
+                    }
+                }
+                _ => {
+                    return Err(AiError::InvalidArgument("Provider [voyageai] only supports text, image, and video embeddings inputs.".into()).into());
+                }
+            }
+        }
+        return Ok(());
+    }
     if provider.driver() == "gemini" {
         let model = model.strip_prefix("models/").unwrap_or(model);
         if inputs.iter().any(|input| input.text().is_none())

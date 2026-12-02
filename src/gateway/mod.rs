@@ -2,6 +2,7 @@
 
 pub(crate) mod anthropic;
 pub(crate) mod chat;
+pub(crate) mod embedding_providers;
 pub(crate) mod gemini;
 pub(crate) mod openai;
 
@@ -240,6 +241,9 @@ pub(crate) async fn generate_embeddings(
             )
             .await
         }
+        "cohere" => embedding_providers::cohere(provider, model, inputs, timeout, provider_options, headers).await,
+        "jina" => embedding_providers::jina(provider, model, inputs, dimensions, timeout, provider_options, headers).await,
+        "voyageai" => embedding_providers::voyage(provider, model, inputs, dimensions, timeout, provider_options, headers).await,
         _ => Err(unsupported(provider, "embedding generation").into()),
     }
 }

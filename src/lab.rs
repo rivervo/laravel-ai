@@ -357,6 +357,9 @@ impl Provider {
         }
         self.model_option("models.embeddings.default").unwrap_or_else(|| {
             match self.driver() {
+                "cohere" => "embed-v4.0",
+                "jina" => "jina-embeddings-v4",
+                "voyageai" => "voyage-4",
                 "openai-compatible" => "",
                 "gemini" => "gemini-embedding-2",
                 _ => "text-embedding-3-small",
@@ -373,6 +376,8 @@ impl Provider {
             .and_then(|dimensions| u32::try_from(dimensions).ok())
             .unwrap_or(match self.driver() {
                 "openai-compatible" => 0,
+                "jina" => 2048,
+                "voyageai" => 1024,
                 "gemini" => 3072,
                 _ => 1536,
             })
