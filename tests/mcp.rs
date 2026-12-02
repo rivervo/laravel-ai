@@ -134,8 +134,11 @@ mod remote {
     use serde_json::{Map, Value, json};
 
     /// Answers `initialize`, `tools/list` and `tools/call` from a script.
+    /// The queued answers, the last call's params and the call results to give.
+    type Script = (Vec<String>, Option<Value>, Vec<Value>);
+
     #[derive(Clone)]
-    struct Scripted(Arc<Mutex<(Vec<String>, Option<Value>, Vec<Value>)>>);
+    struct Scripted(Arc<Mutex<Script>>);
 
     impl Transport for Scripted {
         fn connect(&mut self) -> BoxFuture<'_, laravel::Result<()>> {
