@@ -1734,6 +1734,7 @@ async fn transcribe(
         match provider.driver() {
             "openai" => crate::gateway::openai::generate_transcription(provider, &prompt, headers).await,
             "gemini" => crate::gateway::gemini::generate_transcription(provider, &prompt, headers).await,
+            "groq" => crate::gateway::groq::generate_transcription(provider, &prompt, headers).await,
             "eleven" => crate::gateway::elevenlabs::generate_transcription(provider, &prompt, headers).await,
             "openai-compatible" => {
                 crate::gateway::chat::generate_transcription(

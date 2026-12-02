@@ -442,6 +442,18 @@ pub(crate) fn definitions(provider: &Provider, tools: &Tools) -> laravel::Result
                 Value::Object(definition)
             }
             ("xai", ProviderTool::ToolSearch(_)) => return Err(unsupported(provider, "the [ToolSearch] tool")),
+            // `GroqGateway::mapCodeExecutionTool()` and `mapWebSearchTool()`.
+            ("groq", ProviderTool::CodeExecution(_) | ProviderTool::WebSearch(_)) => {
+                let kind = if matches!(tool, ProviderTool::CodeExecution(_)) {
+                    "code_interpreter"
+                } else {
+                    "browser_search"
+                };
+                let mut definition = Map::new();
+                definition.insert("type".into(), json!(kind));
+                definition.extend(options);
+                Value::Object(definition)
+            }
             (_, ProviderTool::ToolSearch(search)) => {
                 if search.tools.is_empty() {
                     continue;

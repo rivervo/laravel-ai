@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 8] = [
+const TEXT_DRIVERS: [&str; 9] = [
     "openai",
     "anthropic",
     "gemini",
@@ -203,6 +203,7 @@ const TEXT_DRIVERS: [&str; 8] = [
     "xai",
     "cohere",
     "deepseek",
+    "groq",
 ];
 
 impl Provider {
@@ -267,6 +268,7 @@ impl Provider {
         self.model_option("models.transcription.default").unwrap_or_else(|| {
             match self.driver() {
                 "eleven" => "scribe_v2",
+                "groq" => "whisper-large-v3-turbo",
                 "openai-compatible" => "",
                 "gemini" => "gemini-3.5-transcribe",
                 _ => "gpt-transcribe",
@@ -315,6 +317,7 @@ impl Provider {
             match self.driver() {
                 "cohere" => "command-a-03-2025",
                 "deepseek" => "deepseek-flash",
+                "groq" => "openai/gpt-oss-120b",
                 "xai" => "grok-4.7",
                 "openai-compatible" => "",
                 "anthropic" => "claude-sonnet-5-5",
@@ -337,6 +340,7 @@ impl Provider {
             match self.driver() {
                 "cohere" => "command-r7b-12-2024",
                 "deepseek" => "deepseek-flash",
+                "groq" => "openai/gpt-oss-20b",
                 "xai" => "grok-4.20-non-reasoning",
                 "anthropic" => "claude-haiku-5-5",
                 "gemini" => "gemini-3.1-flash-lite",
@@ -358,6 +362,7 @@ impl Provider {
             match self.driver() {
                 "cohere" => "command-a-plus-05-2026",
                 "deepseek" => "deepseek-v4-pro",
+                "groq" => "openai/gpt-oss-120b",
                 "xai" => "grok-4.7",
                 "anthropic" => "claude-fable-5-2",
                 "gemini" => "gemini-4-carbon",

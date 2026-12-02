@@ -8,6 +8,7 @@ pub(crate) mod deepseek;
 pub(crate) mod elevenlabs;
 pub(crate) mod embedding_providers;
 pub(crate) mod gemini;
+pub(crate) mod groq;
 pub(crate) mod openai;
 
 use std::time::Duration;
@@ -48,7 +49,7 @@ pub(crate) struct StepRequest {
 /// Inlines the attachments' content as the provider's gateway reads it.
 pub(crate) async fn inline_attachments(messages: &mut [Message], driver: &str) -> laravel::Result<()> {
     // These gateways read each file's content as they map it, as PHP's do.
-    if driver == "deepseek" {
+    if matches!(driver, "deepseek" | "groq") {
         return Ok(());
     }
     {
@@ -120,6 +121,7 @@ pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) 
         "anthropic" => return anthropic::stream_step(request, invocation_id),
         "gemini" => return gemini::stream_step(request, invocation_id),
         "deepseek" => return deepseek::stream_step(request, invocation_id),
+        "groq" => return groq::stream_step(request, invocation_id),
         driver => {
             if let Some(flavor) = chat::flavor(driver) {
                 return chat::stream_step(request, invocation_id, flavor);
@@ -216,6 +218,7 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
         "anthropic" => anthropic::generate_text_step(request).await,
         "gemini" => gemini::generate_text_step(request).await,
         "deepseek" => deepseek::generate_text_step(request).await,
+        "groq" => groq::generate_text_step(request).await,
         driver if chat::flavor(driver).is_some() => {
             chat::generate_text_step(request, chat::flavor(driver).unwrap_or(&chat::OPENAI_COMPATIBLE)).await
         }
