@@ -22,11 +22,13 @@ mysql = ["laravel-rust/database-mysql"]
 
 [dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database"] }
+async-stream = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+tracing = "0.1"
 
 [dev-dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database", "database-sqlite"] }

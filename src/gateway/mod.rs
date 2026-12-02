@@ -59,6 +59,105 @@ pub(crate) struct StepResponse {
     pub reasoning: String,
 }
 
+/// What a streamed step produces: its events, then its response, or `None` when the provider
+/// ended the stream with an error event.
+pub(crate) enum StepItem {
+    Event(crate::stream::StreamEvent),
+    Done(Option<StepResponse>),
+}
+
+pub(crate) type StepStream = futures_util::stream::BoxStream<'static, laravel::Result<StepItem>>;
+
+/// Streams one step with the provider's driver: `generateStreamStep()`. A driver without a
+/// streaming implementation generates the step, then describes it with events: `eventsFor()`.
+pub(crate) fn generate_stream_step(request: StepRequest, invocation_id: String) -> StepStream {
+    use futures_util::StreamExt;
+
+    if request.provider.driver() == "openai" {
+        return openai::stream_step(request, invocation_id);
+    }
+    async_stream::try_stream! {
+        let response = generate_text_step(&request).await?;
+        for event in events_for(&invocation_id, request.provider.name(), &request.model, &response) {
+            yield StepItem::Event(event);
+        }
+        yield StepItem::Done(Some(response));
+    }
+    .boxed()
+}
+
+/// The events describing a step generated without streaming: `eventsFor()`.
+pub(crate) fn events_for(
+    invocation_id: &str,
+    provider: &str,
+    model: &str,
+    response: &StepResponse,
+) -> Vec<crate::stream::StreamEvent> {
+    use crate::stream::{StreamEvent, StreamEventKind, event_id};
+
+    let mut events = vec![StreamEvent::new(StreamEventKind::StreamStart {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        metadata: None,
+    })];
+    if !response.text.trim().is_empty() {
+        let message_id = event_id();
+        events.push(StreamEvent::new(StreamEventKind::TextStart {
+            message_id: message_id.clone(),
+        }));
+        events.push(StreamEvent::new(StreamEventKind::TextDelta {
+            message_id: message_id.clone(),
+            delta: response.text.clone(),
+        }));
+        events.push(StreamEvent::new(StreamEventKind::TextEnd { message_id }));
+    }
+    for tool_call in &response.tool_calls {
+        events.push(StreamEvent::new(StreamEventKind::ToolCall {
+            tool_call: tool_call.clone(),
+        }));
+    }
+    events
+        .into_iter()
+        .map(|event| event.with_invocation_id(invocation_id))
+        .collect()
+}
+
+/// Sends a streaming request, retrying as [`send`] does, and turns failed responses into
+/// [`AiError`]s.
+pub(crate) async fn send_stream(
+    provider: &str,
+    handling: &ErrorHandling,
+    request: impl Fn() -> PendingRequest,
+) -> laravel::Result<client::StreamedResponse> {
+    let mut attempt = 1;
+    loop {
+        let response = request()
+            .stream()
+            .await
+            .map_err(|error| connection_error(provider, error))?;
+        if response.successful() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let retry_after = response.header("retry-after").map(str::to_owned);
+        let text = response
+            .into_response()
+            .await
+            .map(|response| response.text().into_owned())
+            .unwrap_or_default();
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        match retry_after_seconds(handling, status, retry_after.as_deref(), &body) {
+            Some(seconds) if attempt < 2 => {
+                attempt += 1;
+                if seconds > 0 {
+                    laravel::task::sleep(Duration::from_secs(seconds)).await;
+                }
+            }
+            _ => return Err(error_for(handling, provider, status, &text).into()),
+        }
+    }
+}
+
 /// Generates one step with the provider's driver.
 pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result<StepResponse> {
     match request.provider.driver() {

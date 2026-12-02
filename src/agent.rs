@@ -107,6 +107,19 @@ pub trait Agent: Send + Sync + 'static {
         }
     }
 
+    /// Streams the answer to a prompt: `stream($prompt)`. Return it from a route for server-sent
+    /// events, iterate it as a `Stream`, or `collect()` it.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a structured agent, or a provider without text generation.
+    fn stream(&self, prompt: impl Into<String>) -> laravel::Result<crate::stream::StreamableAgentResponse>
+    where
+        Self: Sized,
+    {
+        self.prompt(prompt).stream()
+    }
+
     /// Fakes the agent for the running application: `Agent::fake($responses)`. Prompts get the
     /// responses in order, then `Fake response for prompt: ...` (or fake structured data).
     fn fake<R: Into<FakeResponse>>(responses: impl IntoIterator<Item = R>) -> AgentFake<Self>
@@ -148,6 +161,17 @@ pub struct PendingPrompt<'a, A: Agent> {
 }
 
 impl<A: Agent> PendingPrompt<'_, A> {
+    /// Streams the answer instead of waiting for it: `stream($prompt)`. Nothing is sent until the
+    /// response is read.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a structured agent ("Streaming structured output is not currently supported."),
+    /// or a provider without text generation.
+    pub fn stream(self) -> laravel::Result<crate::stream::StreamableAgentResponse> {
+        stream_prompt(self)
+    }
+
     /// The provider: `prompt(provider: ...)`.
     pub fn provider(mut self, provider: impl Into<String>) -> Self {
         self.provider = Some(provider.into());
@@ -299,6 +323,228 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
     })
     .await?;
     Ok(response)
+}
+
+/// `StreamsText::stream()` and `TextGenerationLoop::stream()`.
+fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<crate::stream::StreamableAgentResponse> {
+    use crate::stream::{StreamEvent, StreamEventKind, StreamableAgentResponse, StreamedAgentResponse, event_id};
+
+    let agent = pending.agent;
+    let config = config::current();
+    let name = pending
+        .provider
+        .or_else(|| agent.provider())
+        .unwrap_or_else(|| config.default.clone());
+    let provider = Provider::named(&config, &name);
+    let model = pending
+        .model
+        .or_else(|| agent.model())
+        .unwrap_or_else(|| provider.default_text_model());
+    let timeout = pending.timeout.unwrap_or_else(|| agent.timeout());
+    let invocation_id = laravel::str::uuid7().to_string();
+    let agent_name = type_name::<A>().to_owned();
+
+    if agent.schema(&JsonSchema).is_some() {
+        return Err(crate::error::AiError::InvalidArgument(
+            "Streaming structured output is not currently supported.".to_owned(),
+        )
+        .into());
+    }
+
+    let prompt = AgentPrompt {
+        agent: agent_name.clone(),
+        prompt: pending.prompt.clone(),
+        provider: provider.name().to_owned(),
+        model: model.clone(),
+        timeout,
+    };
+    let meta = Meta::new(provider.name(), &model);
+
+    if let Some(fake) = fake_response::<A>(&prompt, None, &invocation_id) {
+        let id = invocation_id.clone();
+        let events = async_stream::try_stream! {
+            let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
+            yield event(StreamEventKind::StreamStart {
+                provider: prompt.provider.clone(),
+                model: prompt.model.clone(),
+                metadata: None,
+            });
+            if !fake.text.is_empty() {
+                let message_id = event_id();
+                yield event(StreamEventKind::TextStart { message_id: message_id.clone() });
+                for (index, word) in fake.text.split(' ').enumerate() {
+                    let delta = if index > 0 { format!(" {word}") } else { word.to_owned() };
+                    yield event(StreamEventKind::TextDelta { message_id: message_id.clone(), delta });
+                }
+                yield event(StreamEventKind::TextEnd { message_id });
+            }
+            yield event(StreamEventKind::StreamEnd {
+                reason: FinishReason::Stop.as_str().to_owned(),
+                usage: TextUsage::default(),
+                steps: fake.steps.clone(),
+            });
+        };
+        return Ok(StreamableAgentResponse::new(invocation_id, events, meta));
+    }
+
+    provider.ensure_text()?;
+
+    let mut tools = Tools::new();
+    agent.tools(&mut tools);
+    let max_steps = agent.max_steps().map_or_else(
+        || {
+            let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
+            if count > 0 {
+                ((f64::from(count) * 1.5).round() as u32).min(DEFAULT_MAX_STEPS)
+            } else {
+                5
+            }
+        },
+        |steps| steps.max(1),
+    );
+    let mut messages = agent.messages();
+    messages.push(Message::user(pending.prompt));
+    let base = StepRequest {
+        provider: provider.clone(),
+        model: model.clone(),
+        instructions: agent.instructions(),
+        messages: Vec::new(),
+        tools: tools.clone(),
+        schema: None,
+        options: TextGenerationOptions {
+            max_tokens: agent.max_tokens(),
+            temperature: agent.temperature(),
+            ..TextGenerationOptions::default()
+        },
+        timeout,
+    };
+
+    let id = invocation_id.clone();
+    let stream_meta = meta.clone();
+    let events = async_stream::try_stream! {
+        events::dispatch(crate::events::StreamingAgent { invocation_id: id.clone(), prompt: prompt.clone() }).await?;
+        let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
+        let mut all: Vec<StreamEvent> = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
+        let mut usage = TextUsage::default();
+        let mut final_reason: Option<FinishReason> = None;
+        let mut messages = messages;
+
+        for step_number in 0..max_steps {
+            let is_final_step = step_number + 1 >= max_steps;
+            let mut request = base.clone();
+            request.messages = messages.clone();
+            let mut step_stream = gateway::generate_stream_step(request, id.clone());
+            let mut response: Option<Option<gateway::StepResponse>> = None;
+            let mut last_error: Option<StreamEvent> = None;
+            let mut unfinished: Vec<(String, String, String)> = Vec::new();
+            let mut reasoning = String::new();
+
+            while let Some(item) = futures_util::StreamExt::next(&mut step_stream).await {
+                match item? {
+                    gateway::StepItem::Event(streamed) => {
+                        match &streamed.kind {
+                            StreamEventKind::Error { .. } => last_error = Some(streamed.clone()),
+                            StreamEventKind::ReasoningDelta { delta, .. } => reasoning.push_str(delta),
+                            StreamEventKind::ToolInputStart { tool_id, tool_name } => {
+                                unfinished.push((tool_id.clone(), tool_name.clone(), String::new()));
+                            }
+                            StreamEventKind::ToolInputDelta { tool_id, delta } => {
+                                if let Some(input) = unfinished.iter_mut().find(|input| &input.0 == tool_id) {
+                                    input.2.push_str(delta);
+                                }
+                            }
+                            StreamEventKind::ToolCall { tool_call } => unfinished.retain(|input| input.0 != tool_call.id),
+                            _ => {}
+                        }
+                        all.push(streamed.clone());
+                        yield streamed;
+                    }
+                    gateway::StepItem::Done(done) => response = Some(done),
+                }
+            }
+
+            let Some(Some(mut result)) = response else {
+                let message = match last_error.map(|error| error.kind) {
+                    Some(StreamEventKind::Error { message, .. }) => message,
+                    _ => "The provider ended the stream without a response.".to_owned(),
+                };
+                Err(crate::error::AiError::Stream(message))?;
+                return;
+            };
+
+            for (tool_id, tool_name, input) in unfinished {
+                let error = event(StreamEventKind::ToolInputError {
+                    tool_id,
+                    tool_name,
+                    input,
+                    error: "This tool call was not executed because its input did not complete.".to_owned(),
+                });
+                all.push(error.clone());
+                yield error;
+            }
+            if result.reasoning.is_empty() {
+                result.reasoning = reasoning;
+            }
+
+            usage = usage.add(&result.usage);
+            final_reason = Some(result.finish_reason);
+
+            let wants_tools = result.finish_reason == FinishReason::ToolCalls && !result.tool_calls.is_empty() && !is_final_step;
+            let mut tool_results = Vec::new();
+            if wants_tools {
+                for call in &result.tool_calls {
+                    let tool_result = invoke_tool(&tools, call, &id, &agent_name).await?;
+                    let streamed = event(StreamEventKind::ToolResult {
+                        successful: tool_result.successful(),
+                        error: tool_result.error().map(str::to_owned),
+                        denied: tool_result.denied,
+                        preliminary: false,
+                        tool_result: tool_result.clone(),
+                    });
+                    all.push(streamed.clone());
+                    yield streamed;
+                    tool_results.push(tool_result);
+                }
+            }
+
+            steps.push(Step {
+                text: result.text.clone(),
+                tool_calls: result.tool_calls.clone(),
+                tool_results: tool_results.clone(),
+                finish_reason: result.finish_reason,
+                usage: result.usage,
+                meta: result.meta.clone(),
+                reasoning: result.reasoning.clone(),
+                replay_blocks: result.replay_blocks.clone(),
+            });
+            messages.push(Message::Assistant {
+                content: result.text.clone(),
+                tool_calls: result.tool_calls.clone(),
+                replay_blocks: result.replay_blocks.clone(),
+                replay_blocks_provider: Some(base.provider.driver().to_owned()),
+            });
+            if tool_results.is_empty() && result.finish_reason != FinishReason::Continue {
+                break;
+            }
+            if !tool_results.is_empty() {
+                messages.push(Message::ToolResult { tool_results });
+            }
+        }
+
+        let end = event(StreamEventKind::StreamEnd {
+            reason: final_reason.unwrap_or(FinishReason::Stop).as_str().to_owned(),
+            usage,
+            steps,
+        });
+        all.push(end.clone());
+        yield end;
+
+        let response = StreamedAgentResponse::from_events(id.clone(), all, stream_meta);
+        events::dispatch(crate::events::AgentStreamed { invocation_id: id.clone(), prompt: prompt.clone(), response }).await?;
+    };
+
+    Ok(StreamableAgentResponse::new(invocation_id, events, meta))
 }
 
 /// Runs a tool the model called: `InvokesTools`. An unknown tool or a failing one becomes a

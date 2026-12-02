@@ -49,6 +49,26 @@ pub struct AgentPrompted {
     pub response: AgentResponse,
 }
 
+/// An agent is about to stream its answer: `StreamingAgent`.
+#[derive(Debug, Clone, Event)]
+pub struct StreamingAgent {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The prompt.
+    pub prompt: AgentPrompt,
+}
+
+/// An agent streamed its answer: `AgentStreamed`.
+#[derive(Debug, Clone, Event)]
+pub struct AgentStreamed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The prompt.
+    pub prompt: AgentPrompt,
+    /// The whole streamed answer.
+    pub response: crate::stream::StreamedAgentResponse,
+}
+
 /// A tool is about to run: `InvokingTool`.
 #[derive(Debug, Clone, Event)]
 pub struct InvokingTool {

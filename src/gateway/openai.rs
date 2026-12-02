@@ -163,6 +163,219 @@ pub(crate) async fn generate_text_step(request: &StepRequest) -> laravel::Result
     Ok(parse(&data, request))
 }
 
+/// Streams one step: `HandlesTextGeneration::processTextStream()` over the Responses API's
+/// server-sent events.
+pub(crate) fn stream_step(request: StepRequest, invocation_id: String) -> super::StepStream {
+    use futures_util::StreamExt;
+
+    use crate::stream::{StreamEvent, StreamEventKind, event_id};
+
+    async_stream::try_stream! {
+        let mut body = body(&request);
+        body["stream"] = json!(true);
+        let response = super::send_stream(request.provider.name(), &DEFAULT_ERROR_HANDLING, || {
+            self::request(&request.provider, request.timeout).post("responses").json(&body)
+        })
+        .await?;
+        let provider = request.provider.name().to_owned();
+        let event = |kind| StreamEvent::new(kind).with_invocation_id(invocation_id.clone());
+
+        let mut message_id = event_id();
+        let mut reasoning_id = String::new();
+        let mut stream_started = false;
+        let mut text_started = false;
+        let mut text = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut pending: Vec<(String, Option<String>, String, String, Option<Value>)> = Vec::new();
+        let mut reasoning_items: Vec<Value> = Vec::new();
+        let mut response_data = Value::Null;
+
+        let mut events = response.events();
+        while let Some(sse) = events.next().await {
+            let sse = sse?;
+            let Ok(data) = serde_json::from_str::<Value>(sse.data()) else { continue };
+            let kind = data["type"].as_str().unwrap_or_default().to_owned();
+
+            if kind == "error" || kind == "response.failed" {
+                let error = if data["response"]["error"].is_object() {
+                    data["response"]["error"].clone()
+                } else if data["error"].is_object() {
+                    data["error"].clone()
+                } else {
+                    data.clone()
+                };
+                let usage = data["response"]["usage"].is_object().then(|| usage_of(&data["response"]));
+                yield super::StepItem::Event(event(StreamEventKind::Error {
+                    code: error["code"].as_str().unwrap_or("unknown_error").to_owned(),
+                    message: error["message"].as_str().unwrap_or("Unknown error").to_owned(),
+                    recoverable: false,
+                    metadata: None,
+                    usage,
+                }));
+                yield super::StepItem::Done(None);
+                return;
+            }
+            if kind == "response.created" && !stream_started {
+                stream_started = true;
+                yield super::StepItem::Event(event(StreamEventKind::StreamStart {
+                    provider: provider.clone(),
+                    model: data["response"]["model"].as_str().unwrap_or(&request.model).to_owned(),
+                    metadata: None,
+                }));
+                continue;
+            }
+            if kind == "response.output_text.delta" {
+                let delta = data["delta"].as_str().unwrap_or_default().to_owned();
+                text.push_str(&delta);
+                if !delta.is_empty() {
+                    if !text_started {
+                        text_started = true;
+                        yield super::StepItem::Event(event(StreamEventKind::TextStart { message_id: message_id.clone() }));
+                    }
+                    yield super::StepItem::Event(event(StreamEventKind::TextDelta { message_id: message_id.clone(), delta }));
+                }
+                continue;
+            }
+            if kind == "response.output_text.annotation.added" {
+                let annotation = &data["annotation"];
+                if annotation["type"] == "url_citation" {
+                    yield super::StepItem::Event(event(StreamEventKind::Citation {
+                        message_id: message_id.clone(),
+                        citation: crate::data::UrlCitation {
+                            url: annotation["url"].as_str().unwrap_or_default().to_owned(),
+                            title: annotation["title"].as_str().map(str::to_owned),
+                            start_index: annotation["start_index"].as_u64(),
+                            end_index: annotation["end_index"].as_u64(),
+                        },
+                    }));
+                }
+                continue;
+            }
+            if kind == "response.output_text.done" && text_started {
+                yield super::StepItem::Event(event(StreamEventKind::TextEnd { message_id: message_id.clone() }));
+                text_started = false;
+                message_id = event_id();
+                continue;
+            }
+            if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+                let delta = data["delta"].as_str().unwrap_or_default().to_owned();
+                if !delta.is_empty() {
+                    if reasoning_id.is_empty() {
+                        reasoning_id = event_id();
+                        yield super::StepItem::Event(event(StreamEventKind::ReasoningStart { reasoning_id: reasoning_id.clone() }));
+                    }
+                    yield super::StepItem::Event(event(StreamEventKind::ReasoningDelta {
+                        reasoning_id: reasoning_id.clone(),
+                        delta,
+                        summary: None,
+                    }));
+                }
+                continue;
+            }
+            let item_type = data["item"]["type"].as_str().unwrap_or_default().to_owned();
+            if kind == "response.output_item.done" && item_type == "reasoning" {
+                reasoning_items.push(data["item"].clone());
+                if !reasoning_id.is_empty() {
+                    yield super::StepItem::Event(event(StreamEventKind::ReasoningEnd {
+                        reasoning_id: std::mem::take(&mut reasoning_id),
+                        summary: None,
+                    }));
+                }
+                continue;
+            }
+            if kind == "response.output_item.done" && item_type != "function_call" && item_type.ends_with("_call") {
+                yield super::StepItem::Event(event(StreamEventKind::ProviderTool {
+                    item_id: data["item"]["id"].as_str().unwrap_or_default().to_owned(),
+                    tool_type: item_type.clone(),
+                    data: data["item"].clone(),
+                    status: "completed".to_owned(),
+                    provider: provider.clone(),
+                }));
+                continue;
+            }
+            if let Some((tool_type, status)) = provider_tool_progress(&kind) {
+                yield super::StepItem::Event(event(StreamEventKind::ProviderTool {
+                    item_id: data["item_id"].as_str().unwrap_or_default().to_owned(),
+                    tool_type,
+                    data: data.clone(),
+                    status,
+                    provider: provider.clone(),
+                }));
+                continue;
+            }
+            if item_type == "function_call" && kind == "response.output_item.added" {
+                let id = data["item"]["id"].as_str().unwrap_or_default().to_owned();
+                let name = data["item"]["name"].as_str().unwrap_or_default().to_owned();
+                let reasoning = reasoning_items.last().cloned();
+                pending.push((id.clone(), data["item"]["call_id"].as_str().map(str::to_owned), name.clone(), String::new(), reasoning));
+                if !id.is_empty() && !name.is_empty() {
+                    yield super::StepItem::Event(event(StreamEventKind::ToolInputStart { tool_id: id, tool_name: name }));
+                }
+                continue;
+            }
+            if kind == "response.function_call_arguments.delta" {
+                let id = data["item_id"].as_str().unwrap_or_default();
+                let delta = data["delta"].as_str().unwrap_or_default().to_owned();
+                if let Some(call) = pending.iter_mut().find(|call| call.0 == id) {
+                    call.3.push_str(&delta);
+                    if !delta.is_empty() && !call.2.is_empty() {
+                        yield super::StepItem::Event(event(StreamEventKind::ToolInputDelta { tool_id: id.to_owned(), delta }));
+                    }
+                }
+                continue;
+            }
+            if kind == "response.function_call_arguments.done" {
+                let id = data["item_id"].as_str().unwrap_or_default();
+                let arguments = data["arguments"].as_str().unwrap_or_default();
+                if let Some(call) = pending.iter_mut().find(|call| call.0 == id) {
+                    if !arguments.is_empty() {
+                        call.3 = arguments.to_owned();
+                    }
+                    let parsed = serde_json::from_str::<Map<String, Value>>(if call.3.is_empty() { "{}" } else { &call.3 })
+                        .unwrap_or_default();
+                    let mut tool_call = ToolCall::new(call.0.clone(), call.2.clone(), parsed);
+                    tool_call.result_id = call.1.clone();
+                    if let Some(reasoning) = &call.4 {
+                        tool_call.reasoning_id = reasoning["id"].as_str().map(str::to_owned);
+                        tool_call.reasoning_summary = Some(reasoning["summary"].clone());
+                        tool_call.reasoning_encrypted_content = reasoning["encrypted_content"].as_str().map(str::to_owned);
+                    }
+                    tool_calls.push(tool_call.clone());
+                    yield super::StepItem::Event(event(StreamEventKind::ToolCall { tool_call }));
+                }
+                continue;
+            }
+            if kind == "response.completed" || kind == "response.incomplete" {
+                response_data = data["response"].clone();
+            }
+        }
+
+        if response_data.is_null() {
+            yield super::StepItem::Done(None);
+            return;
+        }
+        let mut parsed = parse(&response_data, &request);
+        parsed.text = text;
+        parsed.tool_calls = tool_calls;
+        yield super::StepItem::Done(Some(parsed));
+    }
+    .boxed()
+}
+
+/// `response.{type}_call[_code].{status}`: a provider tool's progress.
+fn provider_tool_progress(kind: &str) -> Option<(String, String)> {
+    let rest = kind.strip_prefix("response.")?;
+    let (head, status) = rest.split_once('.')?;
+    let (tool, code) = match head.strip_suffix("_code") {
+        Some(tool) => (tool, true),
+        None => (head, false),
+    };
+    if !tool.ends_with("_call") || tool == "function_call" || !tool.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+        return None;
+    }
+    Some((tool.to_owned(), if code { format!("code_{status}") } else { status.to_owned() }))
+}
+
 /// `ParsesTextResponses::parseTextResponse`.
 fn parse(data: &Value, request: &StepRequest) -> StepResponse {
     let output = data["output"].as_array().cloned().unwrap_or_default();
@@ -194,14 +407,7 @@ fn parse(data: &Value, request: &StepRequest) -> StepResponse {
         })
         .collect();
 
-    let usage = &data["usage"];
-    let usage = TextUsage {
-        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
-        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
-        cache_read_input_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
-        cache_write_input_tokens: usage["input_tokens_details"]["cache_write_tokens"].as_u64(),
-        reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
-    };
+    let usage = usage_of(data);
 
     let structured = request.schema.as_ref().map(|_| decode_structured_output(&text));
 
@@ -217,6 +423,18 @@ fn parse(data: &Value, request: &StepRequest) -> StepResponse {
         structured,
         replay_blocks: output,
         ..StepResponse::default()
+    }
+}
+
+/// `extractUsage`.
+fn usage_of(data: &Value) -> TextUsage {
+    let usage = &data["usage"];
+    TextUsage {
+        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_input_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+        cache_write_input_tokens: usage["input_tokens_details"]["cache_write_tokens"].as_u64(),
+        reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
     }
 }
 
