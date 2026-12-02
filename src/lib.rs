@@ -9,6 +9,7 @@ pub mod broadcasting;
 pub mod builtin_tools;
 pub mod classification;
 mod config;
+pub mod console;
 pub mod conversations;
 pub mod data;
 pub mod embeddings;

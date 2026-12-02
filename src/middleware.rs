@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
+pub use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
 
 use crate::data::{Step, TextUsage};
