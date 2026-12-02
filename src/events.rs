@@ -69,6 +69,21 @@ pub struct AgentStreamed {
     pub response: crate::stream::StreamedAgentResponse,
 }
 
+/// An agent's provider failed and the next one is prompted: `AgentFailedOver`.
+#[derive(Debug, Clone, Event)]
+pub struct AgentFailedOver {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The agent's type name.
+    pub agent: String,
+    /// The provider that failed.
+    pub provider: String,
+    /// Its model.
+    pub model: String,
+    /// The error's message.
+    pub error: String,
+}
+
 /// A tool is about to run: `InvokingTool`.
 #[derive(Debug, Clone, Event)]
 pub struct InvokingTool {

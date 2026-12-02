@@ -77,6 +77,24 @@ pub trait Agent: Send + Sync + 'static {
         None
     }
 
+    /// The providers to fail over between, with optional models: the `#[Provider]` attribute
+    /// with an array, such as `[("openai", None), ("anthropic", Some("claude-…"))]`. When the
+    /// first is rate limited, overloaded, out of credits or unreachable, the next is prompted.
+    /// Empty uses [`provider`](Self::provider).
+    fn providers(&self) -> Vec<(String, Option<String>)> {
+        Vec::new()
+    }
+
+    /// Prompts the provider's smartest model by default: the `#[UseSmartestModel]` attribute.
+    fn use_smartest_model(&self) -> bool {
+        false
+    }
+
+    /// Prompts the provider's cheapest model by default: the `#[UseCheapestModel]` attribute.
+    fn use_cheapest_model(&self) -> bool {
+        false
+    }
+
     /// The model: the `#[Model]` attribute. The provider's default when `None`.
     fn model(&self) -> Option<String> {
         None
@@ -115,6 +133,8 @@ pub trait Agent: Send + Sync + 'static {
             provider: None,
             model: None,
             timeout: None,
+            providers: None,
+            invocation_id: None,
         }
     }
 
@@ -169,9 +189,54 @@ pub struct PendingPrompt<'a, A: Agent> {
     provider: Option<String>,
     model: Option<String>,
     timeout: Option<u64>,
+    providers: Option<Vec<(String, Option<String>)>>,
+    invocation_id: Option<String>,
 }
 
 impl<A: Agent> PendingPrompt<'_, A> {
+    /// The providers to fail over between, with optional models: `prompt(provider: [...])`.
+    #[must_use]
+    pub fn providers<P: Into<String>>(mut self, providers: impl IntoIterator<Item = (P, Option<String>)>) -> Self {
+        self.providers = Some(
+            providers
+                .into_iter()
+                .map(|(provider, model)| (provider.into(), model))
+                .collect(),
+        );
+        self
+    }
+
+    /// The providers and models to try, in order: `getProvidersAndModelsForFailover()`.
+    fn candidates(&self) -> Vec<(String, Option<String>)> {
+        if let Some(providers) = &self.providers {
+            return providers.clone();
+        }
+        if let Some(provider) = &self.provider {
+            return vec![(provider.clone(), self.model.clone())];
+        }
+        let providers = self.agent.providers();
+        if !providers.is_empty() {
+            return providers;
+        }
+        let provider = self
+            .agent
+            .provider()
+            .unwrap_or_else(|| config::current().default.clone());
+        vec![(provider, self.model.clone().or_else(|| self.agent.model()))]
+    }
+
+    fn attempt(&self, provider: &str, model: Option<String>, invocation_id: &str) -> Self {
+        PendingPrompt {
+            agent: self.agent,
+            prompt: self.prompt.clone(),
+            provider: Some(provider.to_owned()),
+            model,
+            timeout: self.timeout,
+            providers: None,
+            invocation_id: Some(invocation_id.to_owned()),
+        }
+    }
+
     /// Streams the answer instead of waiting for it: `stream($prompt)`. Nothing is sent until the
     /// response is read.
     ///
@@ -180,7 +245,65 @@ impl<A: Agent> PendingPrompt<'_, A> {
     /// Fails for a structured agent ("Streaming structured output is not currently supported."),
     /// or a provider without text generation.
     pub fn stream(self) -> laravel::Result<crate::stream::StreamableAgentResponse> {
-        stream_prompt(self)
+        let candidates = self.candidates();
+        if candidates.len() <= 1 || testing::is_faked::<A>() {
+            return stream_prompt(self);
+        }
+        // Each attempt is set up now and only sends when read; a provider fails over only while
+        // nothing of its stream has reached the reader yet.
+        let invocation_id = self
+            .invocation_id
+            .clone()
+            .unwrap_or_else(|| laravel::str::uuid7().to_string());
+        let mut attempts = Vec::new();
+        for (provider, model) in &candidates {
+            let attempt = self.attempt(provider, model.clone(), &invocation_id);
+            let resolved = model
+                .clone()
+                .unwrap_or_else(|| default_model(self.agent, &Provider::named(&config::current(), provider)));
+            attempts.push((provider.clone(), resolved, stream_prompt(attempt)?));
+        }
+        let agent = type_name::<A>().to_owned();
+        let meta = Meta::default();
+        let id = invocation_id.clone();
+        let events = async_stream::stream! {
+            let total = attempts.len();
+            for (index, (provider, model, mut attempt)) in attempts.into_iter().enumerate() {
+                let mut yielded = false;
+                let mut failed = None;
+                while let Some(event) = futures_util::StreamExt::next(&mut attempt).await {
+                    match event {
+                        Ok(event) => {
+                            yielded = true;
+                            yield Ok(event);
+                        }
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                }
+                let Some(error) = failed else { return };
+                let failoverable = error.downcast_ref::<crate::error::AiError>().is_some_and(crate::error::AiError::is_failoverable);
+                if yielded || !failoverable || index + 1 == total {
+                    yield Err(error);
+                    return;
+                }
+                if let Err(error) = events::dispatch(crate::events::AgentFailedOver {
+                    invocation_id: id.clone(),
+                    agent: agent.clone(),
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    error: error.to_string(),
+                })
+                .await
+                {
+                    yield Err(error);
+                    return;
+                }
+            }
+        };
+        Ok(crate::stream::StreamableAgentResponse::new(invocation_id, events, meta))
     }
 
     /// The provider: `prompt(provider: ...)`.
@@ -211,7 +334,56 @@ impl<'a, A: Agent> IntoFuture for PendingPrompt<'a, A> {
     }
 }
 
+/// `withModelFailover()`: each provider in turn, the next after a failoverable error.
 async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentResponse> {
+    let candidates = pending.candidates();
+    if candidates.len() <= 1 {
+        return run_one(pending).await;
+    }
+    let invocation_id = pending
+        .invocation_id
+        .clone()
+        .unwrap_or_else(|| laravel::str::uuid7().to_string());
+    let total = candidates.len();
+    for (index, (provider, model)) in candidates.into_iter().enumerate() {
+        let resolved = model
+            .clone()
+            .unwrap_or_else(|| default_model(pending.agent, &Provider::named(&config::current(), &provider)));
+        match run_one(pending.attempt(&provider, model, &invocation_id)).await {
+            Ok(response) => return Ok(response),
+            Err(error)
+                if index + 1 < total
+                    && error
+                        .downcast_ref::<crate::error::AiError>()
+                        .is_some_and(crate::error::AiError::is_failoverable) =>
+            {
+                events::dispatch(crate::events::AgentFailedOver {
+                    invocation_id: invocation_id.clone(),
+                    agent: type_name::<A>().to_owned(),
+                    provider,
+                    model: resolved,
+                    error: error.to_string(),
+                })
+                .await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the last provider returns")
+}
+
+/// The model of a provider when the agent names none: `getDefaultModelFor()`.
+fn default_model<A: Agent>(agent: &A, provider: &Provider) -> String {
+    if agent.use_smartest_model() {
+        provider.smartest_text_model()
+    } else if agent.use_cheapest_model() {
+        provider.cheapest_text_model()
+    } else {
+        provider.default_text_model()
+    }
+}
+
+async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentResponse> {
     let agent = pending.agent;
     let config = config::current();
     let name = pending
@@ -222,9 +394,12 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
     let model = pending
         .model
         .or_else(|| agent.model())
-        .unwrap_or_else(|| provider.default_text_model());
+        .unwrap_or_else(|| default_model(agent, &provider));
     let timeout = pending.timeout.unwrap_or_else(|| agent.timeout());
-    let invocation_id = laravel::str::uuid7().to_string();
+    let invocation_id = pending
+        .invocation_id
+        .clone()
+        .unwrap_or_else(|| laravel::str::uuid7().to_string());
     let agent_name = type_name::<A>().to_owned();
 
     let prompt = AgentPrompt {
@@ -395,9 +570,12 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let model = pending
         .model
         .or_else(|| agent.model())
-        .unwrap_or_else(|| provider.default_text_model());
+        .unwrap_or_else(|| default_model(agent, &provider));
     let timeout = pending.timeout.unwrap_or_else(|| agent.timeout());
-    let invocation_id = laravel::str::uuid7().to_string();
+    let invocation_id = pending
+        .invocation_id
+        .clone()
+        .unwrap_or_else(|| laravel::str::uuid7().to_string());
     let agent_name = type_name::<A>().to_owned();
 
     if agent.schema(&JsonSchema).is_some() {
