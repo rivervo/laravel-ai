@@ -194,7 +194,7 @@ pub struct Provider {
 }
 
 /// The drivers this release talks to for text generation.
-const TEXT_DRIVERS: [&str; 10] = [
+const TEXT_DRIVERS: [&str; 11] = [
     "openai",
     "anthropic",
     "gemini",
@@ -205,6 +205,7 @@ const TEXT_DRIVERS: [&str; 10] = [
     "deepseek",
     "groq",
     "mistral",
+    "ollama",
 ];
 
 impl Provider {
@@ -322,6 +323,7 @@ impl Provider {
                 "deepseek" => "deepseek-flash",
                 "groq" => "openai/gpt-oss-120b",
                 "mistral" => "mistral-large-4-0",
+                "ollama" => "qwen3.5:4b",
                 "xai" => "grok-4.7",
                 "openai-compatible" => "",
                 "anthropic" => "claude-sonnet-5-5",
@@ -346,6 +348,7 @@ impl Provider {
                 "deepseek" => "deepseek-flash",
                 "groq" => "openai/gpt-oss-20b",
                 "mistral" => "mistral-small-2603",
+                "ollama" => "qwen3.5:0.8b",
                 "xai" => "grok-4.20-non-reasoning",
                 "anthropic" => "claude-haiku-5-5",
                 "gemini" => "gemini-3.1-flash-lite",
@@ -369,6 +372,7 @@ impl Provider {
                 "deepseek" => "deepseek-v4-pro",
                 "groq" => "openai/gpt-oss-120b",
                 "mistral" => "mistral-large-4-0",
+                "ollama" => "gemma4:cloud",
                 "xai" => "grok-4.7",
                 "anthropic" => "claude-fable-5-2",
                 "gemini" => "gemini-4-carbon",
@@ -387,6 +391,7 @@ impl Provider {
             match self.driver() {
                 "cohere" => "embed-v4.0",
                 "mistral" => "mistral-embed-2312",
+                "ollama" => "nomic-embed-text",
                 "jina" => "jina-embeddings-v4",
                 "voyageai" => "voyage-4",
                 "openai-compatible" => "",
@@ -404,7 +409,7 @@ impl Provider {
             .and_then(serde_json::Value::as_u64)
             .and_then(|dimensions| u32::try_from(dimensions).ok())
             .unwrap_or(match self.driver() {
-                "openai-compatible" => 0,
+                "openai-compatible" | "ollama" => 0,
                 "jina" => 2048,
                 "mistral" => 1024,
                 "voyageai" => 1024,
