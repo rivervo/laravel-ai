@@ -505,3 +505,87 @@ async fn a_one_hour_instructions_cache_needs_a_one_hour_tools_cache(_app: Applic
     );
     assert!(http.sent().is_empty());
 }
+
+#[laravel::test(app = create)]
+async fn anonymous_agents_return_structured_output(_app: Application) -> laravel::Result<()> {
+    let http = client::fake().with(
+        "api.openai.com/v1/responses",
+        json!({ "status": "completed", "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "{\"score\":7}" }] }], "usage": {} }),
+    );
+
+    let response = laravel_ai::agent("Score it.")
+        .schema(|schema| vec![("score".into(), schema.integer().required())])
+        .prompt("Go")
+        .await?;
+
+    assert_eq!(response.structured.unwrap()["score"], 7);
+    http.assert_sent(|request| request.data()["text"]["format"]["type"] == "json_schema");
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn agents_prompted_inside_a_tool_know_their_parent(_app: Application) -> laravel::Result<()> {
+    struct Delegate;
+
+    impl Tool for Delegate {
+        fn description(&self) -> String {
+            "Asks another agent.".into()
+        }
+
+        async fn handle(&self, _request: Request) -> laravel::Result<String> {
+            Ok(laravel_ai::agent("Inner.").prompt("Inner?").await?.text)
+        }
+    }
+
+    struct Outer;
+
+    impl Agent for Outer {
+        fn instructions(&self) -> String {
+            "Outer.".into()
+        }
+
+        fn tools(&self, tools: &mut Tools) {
+            tools.add(Delegate);
+        }
+    }
+
+    let events = event::fake();
+    let _http = client::fake().with(
+        "api.openai.com/v1/responses",
+        client::sequence()
+            .push(openai_calls("Delegate"))
+            .push(openai_text("resp_2", "Inner answer."))
+            .push(openai_text("resp_3", "Done.")),
+    );
+
+    Outer.prompt("Go").await?;
+
+    events.assert_dispatched_where::<laravel_ai::events::PromptingAgent>(|event| {
+        event.prompt.parent_invocation_id.is_none() && event.prompt.agent.ends_with("Outer")
+    });
+    events.assert_dispatched_where::<laravel_ai::events::PromptingAgent>(|event| {
+        event.prompt.parent_invocation_id.is_some() && event.prompt.parent_tool_invocation_id.is_some()
+    });
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_failed_prompt_dispatches_agent_failed(_app: Application) {
+    let events = event::fake();
+    let _http = client::fake().with(
+        "api.openai.com/v1/responses",
+        client::response()
+            .status(400)
+            .json(json!({ "error": { "message": "Bad." } })),
+    );
+
+    let _ = Forecaster {
+        choice: None,
+        thinking: false,
+    }
+    .prompt("Go")
+    .await
+    .unwrap_err();
+
+    events.assert_dispatched::<laravel_ai::events::AgentFailed>();
+}

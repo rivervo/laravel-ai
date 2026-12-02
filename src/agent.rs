@@ -208,6 +208,7 @@ pub trait Agent: Send + Sync + 'static {
             invocation_id: None,
             decisions: None,
             attachments: Vec::new(),
+            final_attempt: true,
         }
     }
 
@@ -278,6 +279,8 @@ pub struct PendingPrompt<'a, A: Agent> {
     invocation_id: Option<String>,
     decisions: Option<crate::approvals::Decisions>,
     attachments: Vec<crate::files::File>,
+    /// Whether no provider is left to fail over to: `AgentPrompt::$isFinalAttempt`.
+    final_attempt: bool,
 }
 
 impl<A: Agent> PendingPrompt<'_, A> {
@@ -397,7 +400,7 @@ impl<A: Agent> PendingPrompt<'_, A> {
         vec![(provider, self.model.clone().or_else(|| self.agent.model()))]
     }
 
-    fn attempt(&self, provider: &str, model: Option<String>, invocation_id: &str) -> Self {
+    fn attempt(&self, provider: &str, model: Option<String>, invocation_id: &str, final_attempt: bool) -> Self {
         PendingPrompt {
             agent: self.agent,
             prompt: self.prompt.clone(),
@@ -408,6 +411,7 @@ impl<A: Agent> PendingPrompt<'_, A> {
             invocation_id: Some(invocation_id.to_owned()),
             decisions: self.decisions.clone(),
             attachments: self.attachments.clone(),
+            final_attempt,
         }
     }
 
@@ -430,8 +434,9 @@ impl<A: Agent> PendingPrompt<'_, A> {
             .clone()
             .unwrap_or_else(|| laravel::str::uuid7().to_string());
         let mut attempts = Vec::new();
-        for (provider, model) in &candidates {
-            let attempt = self.attempt(provider, model.clone(), &invocation_id);
+        let total = candidates.len();
+        for (index, (provider, model)) in candidates.iter().enumerate() {
+            let attempt = self.attempt(provider, model.clone(), &invocation_id, index + 1 == total);
             let resolved = model
                 .clone()
                 .unwrap_or_else(|| default_model(self.agent, &Provider::named(&config::current(), provider)));
@@ -523,7 +528,7 @@ async fn run<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<AgentRe
         let resolved = model
             .clone()
             .unwrap_or_else(|| default_model(pending.agent, &Provider::named(&config::current(), &provider)));
-        match run_one(pending.attempt(&provider, model, &invocation_id)).await {
+        match run_one(pending.attempt(&provider, model, &invocation_id, index + 1 == total)).await {
             Ok(response) => return Ok(response),
             Err(error)
                 if index + 1 < total
@@ -606,6 +611,8 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         provider: provider.name().to_owned(),
         model: model.clone(),
         timeout,
+        parent_invocation_id: parent_invocation().0,
+        parent_tool_invocation_id: parent_invocation().1,
     };
     let schema = agent.schema(&JsonSchema);
 
@@ -653,6 +660,8 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     })
     .await?;
 
+    let final_attempt = pending.final_attempt;
+    let result: laravel::Result<AgentResponse> = async {
     let mut tools = Tools::new();
     agent.tools(&mut tools);
     crate::skills::merge_into(&mut tools, agent.skills(), &agent_name);
@@ -903,12 +912,31 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     };
     remember(&mut response, false, None, &approval_results).await?;
     events::dispatch(AgentPrompted {
-        invocation_id,
-        prompt,
+        invocation_id: invocation_id.clone(),
+        prompt: prompt.clone(),
         response: response.clone(),
     })
     .await?;
     Ok(response)
+    }
+    .await;
+
+    // `recordAgentFailure()`: a failoverable error isn't the end while another provider is left.
+    if let Err(error) = &result {
+        let will_retry = !final_attempt
+            && error
+                .downcast_ref::<crate::error::AiError>()
+                .is_some_and(crate::error::AiError::is_failoverable);
+        if !will_retry {
+            events::dispatch(crate::events::AgentFailed {
+                invocation_id,
+                prompt,
+                error: error.to_string(),
+            })
+            .await?;
+        }
+    }
+    result
 }
 
 /// The latest assistant turn's tool calls that no result answers yet: `pendingToolCalls()`.
@@ -1067,6 +1095,8 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         provider: provider.name().to_owned(),
         model: model.clone(),
         timeout,
+        parent_invocation_id: parent_invocation().0,
+        parent_tool_invocation_id: parent_invocation().1,
     };
     let meta = Meta::new(provider.name(), &model);
     let mut turn = crate::conversations::turn_for(agent.conversation());
@@ -1222,6 +1252,9 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
     let step_middleware = agent.middleware();
     let decisions = pending.decisions.clone();
     let attachments = pending.attachments.clone();
+    let final_attempt = pending.final_attempt;
+    let failed_prompt = prompt.clone();
+    let failed_id = invocation_id.clone();
     let events = async_stream::try_stream! {
         events::dispatch(crate::events::StreamingAgent { invocation_id: id.clone(), prompt: prompt.clone() }).await?;
         let event = |kind| StreamEvent::new(kind).with_invocation_id(id.clone());
@@ -1491,7 +1524,46 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         events::dispatch(crate::events::AgentStreamed { invocation_id: id.clone(), prompt: prompt.clone(), response }).await?;
     };
 
+    // `recordAgentFailure()`: a failoverable error isn't the end while another provider is left
+    // and nothing of this stream reached the reader.
+    let events = async_stream::stream! {
+        let mut events = std::pin::pin!(events);
+        let mut yielded = false;
+        while let Some(item) = futures_util::StreamExt::next(&mut events).await {
+            let item: laravel::Result<StreamEvent> = item;
+            if let Err(error) = &item {
+                let will_retry = !final_attempt
+                    && !yielded
+                    && error.downcast_ref::<crate::error::AiError>().is_some_and(crate::error::AiError::is_failoverable);
+                if !will_retry
+                    && let Err(error) = events::dispatch(crate::events::AgentFailed {
+                        invocation_id: failed_id.clone(),
+                        prompt: failed_prompt.clone(),
+                        error: error.to_string(),
+                    })
+                    .await
+                {
+                    yield Err(error);
+                    return;
+                }
+            } else {
+                yielded = true;
+            }
+            yield item;
+        }
+    };
+
     Ok(finish(StreamableAgentResponse::new(invocation_id, events, meta)))
+}
+
+tokio::task_local! {
+    /// The invocation and tool invocation a tool runs in: `ParentInvocation::$current`.
+    static PARENT_INVOCATION: (Option<String>, Option<String>);
+}
+
+/// `ParentInvocation::current()`: who prompted the agent being prompted now, from inside a tool.
+fn parent_invocation() -> (Option<String>, Option<String>) {
+    PARENT_INVOCATION.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// How a tool call resolves at this point of the run: `resolvedToolResult()`.
@@ -1590,7 +1662,12 @@ async fn execute_tool(
     .await?;
 
     let started = Instant::now();
-    let text = match tool.handle(Request::for_call(arguments.clone(), &call.id)).await {
+    // Any agent prompted while this tool runs is a child of this tool call: `ParentInvocation::within()`.
+    let parent = (Some(invocation_id.to_owned()), Some(tool_invocation_id.clone()));
+    let handled = PARENT_INVOCATION
+        .scope(parent, tool.handle(Request::for_call(arguments.clone(), &call.id)))
+        .await;
+    let text = match handled {
         Ok(text) => text,
         Err(error) => match error.downcast_ref::<laravel::validation::InvalidInput>() {
             Some(invalid) => {
@@ -1830,7 +1907,10 @@ pub struct AnonymousAgent {
     instructions: String,
     messages: Vec<Message>,
     tools: Tools,
+    schema: Option<std::sync::Arc<AnonymousSchema>>,
 }
+
+type AnonymousSchema = dyn Fn(&JsonSchema) -> Properties + Send + Sync;
 
 impl AnonymousAgent {
     /// The conversation so far: `agent(messages: ...)`.
@@ -1846,6 +1926,13 @@ impl AnonymousAgent {
         self.tools = tools;
         self
     }
+
+    /// The structured output: `agent(schema: ...)`, PHP's `StructuredAnonymousAgent`.
+    #[must_use]
+    pub fn schema(mut self, schema: impl Fn(&JsonSchema) -> Properties + Send + Sync + 'static) -> Self {
+        self.schema = Some(std::sync::Arc::new(schema));
+        self
+    }
 }
 
 impl Agent for AnonymousAgent {
@@ -1859,6 +1946,10 @@ impl Agent for AnonymousAgent {
 
     fn tools(&self, tools: &mut Tools) {
         tools.extend(&self.tools);
+    }
+
+    fn schema(&self, schema: &JsonSchema) -> Option<Properties> {
+        self.schema.as_ref().map(|properties| properties(schema))
     }
 }
 

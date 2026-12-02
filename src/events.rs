@@ -22,6 +22,10 @@ pub struct AgentPrompt {
     pub model: String,
     /// The timeout in seconds.
     pub timeout: u64,
+    /// The invocation whose tool prompted this agent: `$parentInvocationId`.
+    pub parent_invocation_id: Option<String>,
+    /// The tool invocation that prompted this agent: `$parentToolInvocationId`.
+    pub parent_tool_invocation_id: Option<String>,
 }
 
 impl AgentPrompt {
@@ -119,6 +123,17 @@ pub struct ToolInvoked {
     pub result: Value,
     /// How long it took, in milliseconds.
     pub time: f64,
+}
+
+/// The agent's run failed for good, with no provider left to fail over to: `AgentFailed`.
+#[derive(Debug, Clone, Event)]
+pub struct AgentFailed {
+    /// The invocation's ID.
+    pub invocation_id: String,
+    /// The prompt.
+    pub prompt: AgentPrompt,
+    /// The error's message.
+    pub error: String,
 }
 
 /// A tool's handler failed: `ToolFailed`.

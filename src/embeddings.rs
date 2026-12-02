@@ -583,10 +583,11 @@ impl Embeddings {
         let uncached: Vec<EmbeddingInput> = missing.iter().map(|index| self.inputs[*index].clone()).collect();
         let response = embeddings(provider, &uncached, dimensions, model, self.timeout, options, headers).await?;
         if response.embeddings.len() != uncached.len() {
-            return Err(AiError::Unsupported(format!(
-                "Expected {} embeddings but the provider returned {}.",
-                uncached.len(),
-                response.embeddings.len()
+            // `EmbeddingsCountMismatchException`.
+            return Err(AiError::Provider(format!(
+                "Provider returned {} embeddings for {} inputs.",
+                response.embeddings.len(),
+                uncached.len()
             ))
             .into());
         }
