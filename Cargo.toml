@@ -26,7 +26,7 @@ mcp = ["dep:laravel-mcp"]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database"] }
 async-stream = "0.3"
 laravel-mcp = { version = "0.2", optional = true }
-base64 = "0.22"
+base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["net", "rt"] }
 md-5 = "0.10"
