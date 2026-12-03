@@ -30,7 +30,7 @@ base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["net", "rt"] }
 md-5 = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 serde_yaml = "0.9"
 inventory = "0.3"
 rand = "0.9"
