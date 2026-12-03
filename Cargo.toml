@@ -33,7 +33,7 @@ md-5 = "0.10"
 sha2 = "0.10"
 serde_yaml = "0.9"
 inventory = "0.3"
-rand = "0.9"
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
