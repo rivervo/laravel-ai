@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-04
+
+- Requires laravel-rust 0.2 (`laravel-rust = "0.2"`): the provider declares its conversation migrations with `laravel::db::migrations!` at module level, as 0.2 requires. See the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/v0.2.0/docs/upgrade.md) for the application side (sticky connections by default, `first_or_create` / `update_or_create` read from the writer).
+- The `mcp` feature requires laravel-mcp 0.3, its laravel-rust 0.2 release.
+- Dependencies: base64 0.23, md-5 0.11, sha2 0.11, rand 0.10.
+
 ## 0.2.0 — 2026-12-02
 
 The rest of Laravel AI v1.4.3.

@@ -6,7 +6,7 @@ pub mod normalizer;
 
 pub use json_schema::{JsonSchema, Properties, Type};
 
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{Map, Value, json};
 
 /// An object schema with additional properties disabled at every level: `Laravel\Ai\ObjectSchema`.

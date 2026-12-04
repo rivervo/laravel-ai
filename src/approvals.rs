@@ -1,6 +1,6 @@
 //! Tool approvals: `Laravel\Ai\Approvals` and `Concerns\InteractsWithApprovals`. A tool asks for
-//! approval with [`Tool::needs_approval`](crate::Tool::needs_approval); the run pauses with the
-//! calls pending, and [`resume`](crate::PendingPrompt::resume) continues it with the user's
+//! approval with [`Tool::needs_approval`]; the run pauses with the
+//! calls pending, and [`resume`](crate::Agent::resume) continues it with the user's
 //! [`Decisions`].
 
 use std::collections::BTreeMap;

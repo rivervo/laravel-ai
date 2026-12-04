@@ -11,6 +11,8 @@ use laravel_ai::schema::{JsonSchema, Properties};
 use laravel_ai::{Agent, AiServiceProvider, ConversationState, RemembersConversations, Request, Tool, Tools};
 use serde_json::json;
 
+laravel::db::migrations!(fn migrations = "tests/database/migrations");
+
 #[model]
 pub struct User {
     pub id: i64,
@@ -26,7 +28,7 @@ fn create() -> Application {
         .with_providers(|providers| {
             providers.add(AiServiceProvider);
         })
-        .with_migrations(laravel::db::migrations!("tests/database/migrations"))
+        .with_migrations(migrations())
         .refresh_database()
         .create()
 }

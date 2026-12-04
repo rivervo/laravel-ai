@@ -603,7 +603,9 @@ impl Stores {
     /// The ID a faked store gets: `fake_store_` and the MD5 of `for`: `Stores::fakeId()`.
     pub fn fake_id(of: &str) -> String {
         use md5::Digest;
-        format!("fake_store_{:x}", md5::Md5::digest(of.as_bytes()))
+        let digest = md5::Md5::digest(of.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("fake_store_{hex}")
     }
 
     /// Whether stores are faked: `isFaked()`.

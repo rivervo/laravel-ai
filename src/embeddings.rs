@@ -239,7 +239,7 @@ impl EmbeddingsFake {
 
 /// `Embeddings::fakeEmbedding()`: a random vector of length 1.
 pub fn fake_embedding(dimensions: u32) -> Vec<f64> {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     let vector: Vec<f64> = (0..dimensions).map(|_| rng.random::<f64>() * 2.0 - 1.0).collect();
     let length = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
