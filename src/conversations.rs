@@ -2,7 +2,7 @@
 //! `DatabaseConversationStore`, over the `agent_conversations` and `agent_conversation_messages`
 //! tables.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use laravel::db::{self, Values, col};
 use laravel::model::Model;
@@ -252,6 +252,36 @@ async fn touch(conversation_id: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// A version 7 UUID for a stored message that's larger than every one this process made before.
+///
+/// The store orders a conversation's messages by ID, as PHP's does, and PHP's `Str::uuid7()` keeps
+/// increasing within a millisecond. A prompt and a quick reply are often saved in the same
+/// millisecond, so an ID that isn't larger than the last one takes the last one's millisecond and
+/// adds one to its random bits.
+fn message_id() -> String {
+    // The 74 random bits sit below the version (bits 76..80) and around the variant (bits 62..64)...
+    const RAND_B: u128 = (1 << 62) - 1;
+    const RAND_A: u128 = 0xfff << 64;
+
+    static LAST: Mutex<u128> = Mutex::new(0);
+
+    let fresh = laravel::str::uuid7().as_u128();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = if fresh > *last {
+        fresh
+    } else if *last & RAND_B != RAND_B {
+        *last + 1
+    } else if *last & RAND_A != RAND_A {
+        (*last & !RAND_B) + (1 << 64)
+    } else {
+        // Every random bit is set: the next millisecond, with the random bits cleared.
+        (((*last >> 80) + 1) << 80) | (fresh & !(RAND_A | RAND_B) & ((1 << 80) - 1))
+    };
+    *last = next;
+
+    laravel::str::Uuid::from_u128(next).to_string()
+}
+
 fn message_row(id: &str, conversation_id: &str, participant: Option<&Participant>, agent: &str, role: &str) -> Values {
     let (kind, key) = keys(participant);
     let now = laravel::now().timestamp();
@@ -274,7 +304,7 @@ async fn db_store_user_message(
     content: &str,
     attachments: &[crate::files::File],
 ) -> laravel::Result<String> {
-    let id = laravel::str::uuid7().to_string();
+    let id = message_id();
     let attachments = Value::Array(attachments.iter().map(crate::files::File::to_array).collect()).to_string();
     messages()
         .insert(
@@ -368,7 +398,7 @@ async fn db_store_assistant_message(
     error: Option<&str>,
     pending: &[crate::approvals::PendingApproval],
 ) -> laravel::Result<String> {
-    let id = laravel::str::uuid7().to_string();
+    let id = message_id();
     let stored_steps: Vec<Value> = if steps.is_empty() {
         vec![
             json!({ "content": text, "tool_calls": [], "reasoning": "", "replay_blocks": [], "provider_tool_calls": [] }),
@@ -1189,5 +1219,22 @@ pub struct ConversationTitleAgent;
 impl Agent for ConversationTitleAgent {
     fn instructions(&self) -> String {
         "Generate a concise 3-5 word title for a conversation that starts with the following message. Use the same language as the message. Respond with only the title, no quotes or punctuation.".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::message_id;
+
+    #[test]
+    fn message_ids_keep_increasing_within_a_millisecond() {
+        let ids: Vec<String> = (0..10_000).map(|_| message_id()).collect();
+
+        assert!(ids.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(ids.iter().all(|id| id.as_bytes()[14] == b'7'));
+        assert!(
+            ids.iter()
+                .all(|id| matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'))
+        );
     }
 }

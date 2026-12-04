@@ -4,6 +4,10 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
+## 0.3.1 — 2026-12-04
+
+- A conversation's messages keep the order they were saved in when two are saved in the same millisecond, such as a prompt and a quick reply: the database store gives messages version 7 UUIDs that keep increasing within a millisecond, as PHP's `Str::uuid7()` does, so ordering by `id` stays correct. The table layout is unchanged.
+
 ## 0.3.0 — 2026-12-04
 
 - Requires laravel-rust 0.2 (`laravel-rust = "0.2"`): the provider declares its conversation migrations with `laravel::db::migrations!` at module level, as 0.2 requires. See the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/v0.2.0/docs/upgrade.md) for the application side (sticky connections by default, `first_or_create` / `update_or_create` read from the writer).
