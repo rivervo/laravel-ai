@@ -4,6 +4,11 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-09
+
+- Requires laravel-rust 0.3 (`laravel-rust = "0.3"`; unified database API without sqlx). The conversation migrations take `laravel::db::Transaction` (was `AnyTransaction`); the table layout is unchanged. See the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/v0.3.0/docs/upgrade.md) for the application side.
+- The `mcp` feature requires laravel-mcp 0.4, its laravel-rust 0.3 release.
+
 ## 0.3.1 — 2026-12-04
 
 - A conversation's messages keep the order they were saved in when two are saved in the same millisecond, such as a prompt and a quick reply: the database store gives messages version 7 UUIDs that keep increasing within a millisecond, as PHP's `Str::uuid7()` does, so ordering by `id` stays correct. The table layout is unchanged.
