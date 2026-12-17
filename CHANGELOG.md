@@ -4,7 +4,11 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
-- Supports laravel-rust 0.4: the requirement is now `>=0.3, <1`, and the `laravel-mcp` requirement is `>=0.4, <1`. Applications on laravel-rust 0.3 keep working.
+## 0.5.0 — 2026-12-17
+
+- Requires laravel-rust 0.4 (`laravel-rust = "0.4"`). The crate uses none of the APIs 0.4 changed, so its code doesn't change. Thanks @MElkmeshi (#6). Applications follow the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/v0.4.0/docs/upgrade.md).
+- The `mcp` feature uses laravel-mcp 0.5 (`laravel-mcp = "0.5"`), the release for laravel-rust 0.4.
+- Dependencies: tokio 1.54.2, indexmap 2.15 (lockfile).
 
 ## 0.4.0 — 2026-12-09
 
