@@ -248,3 +248,119 @@ async fn streams_pause_with_an_approval_request_and_resume(_app: Application) ->
 fn sse(events: &[serde_json::Value]) -> String {
     events.iter().map(|event| format!("data: {event}\n\n")).collect()
 }
+
+fn refund_call_as(call_id: &str, amount: i64) -> serde_json::Value {
+    json!({
+        "status": "completed",
+        "output": [{ "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id, "name": "Refund", "arguments": format!("{{\"amount\":{amount}}}") }],
+        "usage": { "input_tokens": 5, "output_tokens": 3 },
+    })
+}
+
+fn approval_result(id: &str, result: &str) -> laravel_ai::data::ToolResult {
+    laravel_ai::data::ToolResult {
+        id: id.to_owned(),
+        name: "Refund".into(),
+        result: json!(result),
+        ..Default::default()
+    }
+}
+
+async fn stored_results() -> laravel::Result<Vec<serde_json::Value>> {
+    let steps: Vec<String> = db::table("agent_conversation_messages")
+        .filter(col("role").eq("assistant"))
+        .order_by(col("id").asc())
+        .pluck("steps")
+        .await?;
+    Ok(steps
+        .iter()
+        .map(|steps| {
+            let steps: serde_json::Value = serde_json::from_str(steps).unwrap_or_default();
+            steps[0]["tool_calls"][0]["result"].clone()
+        })
+        .collect())
+}
+
+#[laravel::test(app = create)]
+async fn approval_results_are_recorded_once_on_the_paused_turn_they_answer(_app: Application) -> laravel::Result<()> {
+    let _titles = ConversationTitleAgent::fake(["Refund"]);
+    let _http = client::fake().with(
+        "api.openai.com/v1/responses",
+        client::sequence()
+            .push(refund_call_as("call_1", 5))
+            .push(refund_call_as("call_2", 7)),
+    );
+    let user = user().await?;
+    let first = Support::default().for_user(&user).prompt("Refund").await?;
+    let id = first.conversation_id.clone().expect("a conversation");
+    let second = Support::default()
+        .continue_conversation(&id, &user)
+        .prompt("Refund the other one too")
+        .await?;
+    let (first_call, second_call) = (
+        first.pending_approvals[0].id.clone(),
+        second.pending_approvals[0].id.clone(),
+    );
+    let store = laravel_ai::conversations::store().await;
+
+    // The results go to the paused turn whose calls they answer, not the newest one.
+    store
+        .store_approval_results(&id, &[approval_result(&first_call, "Refunded 5")])
+        .await?;
+    assert_eq!(stored_results().await?, [json!("Refunded 5"), serde_json::Value::Null]);
+
+    // A second resume of the same turn doesn't overwrite the first one's results.
+    let error = store
+        .store_approval_results(&id, &[approval_result(&first_call, "Refunded twice")])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<laravel_ai::AiError>(),
+        Some(laravel_ai::AiError::ApprovalMismatch(_))
+    ));
+    assert_eq!(
+        error.to_string(),
+        "The approval results do not match a paused conversation turn."
+    );
+    assert_eq!(stored_results().await?, [json!("Refunded 5"), serde_json::Value::Null]);
+
+    store
+        .store_approval_results(&id, &[approval_result(&second_call, "Refunded 7")])
+        .await?;
+    assert_eq!(stored_results().await?, [json!("Refunded 5"), json!("Refunded 7")]);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_resume_records_its_results_before_calling_the_provider_again(_app: Application) -> laravel::Result<()> {
+    let _titles = ConversationTitleAgent::fake(["Refund"]);
+    let http = client::fake().with(
+        "api.openai.com/v1/responses",
+        client::sequence()
+            .push(refund_call(20))
+            .push(client::response().status(400).body("bad request")),
+    );
+    let user = user().await?;
+    let paused = Support::default().for_user(&user).prompt("Refund my order").await?;
+    let id = paused.conversation_id.clone().expect("a conversation");
+
+    let resumed = Support::default()
+        .continue_conversation(&id, &user)
+        .resume(Decisions::approve_all())
+        .await;
+    assert!(resumed.is_err(), "the provider failed");
+    // The tool ran and its result is on the paused turn, so resuming it again is a mismatch
+    // instead of running the refund a second time.
+    assert_eq!(stored_results().await?, [json!("Refunded 20")]);
+    let again = Support::default()
+        .continue_conversation(&id, &user)
+        .resume(Decisions::approve_all())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        again.downcast_ref::<laravel_ai::AiError>(),
+        Some(laravel_ai::AiError::ApprovalMismatch(_))
+    ));
+    http.assert_sent_count(2);
+    Ok(())
+}

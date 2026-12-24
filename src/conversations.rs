@@ -700,11 +700,25 @@ pub(crate) async fn remember_parts(
     Ok(Some(conversation_id))
 }
 
-/// Records a resumed turn: `storeApprovalResults()`, then `storeAssistantMessage()`, which
-/// continues the paused row.
+/// Records the results of a resume's decided calls on the paused turn, before the run goes on:
+/// `storeApprovalResultRecorderFor()`. Does nothing without a remembered conversation.
+pub(crate) async fn record_approval_results(
+    state: Option<&ConversationState>,
+    approval_results: &[ToolResult],
+) -> laravel::Result<()> {
+    let Some(conversation_id) = state.and_then(ConversationState::current) else {
+        return Ok(());
+    };
+    store()
+        .await
+        .store_approval_results(&conversation_id, approval_results)
+        .await
+}
+
+/// Records a resumed turn: `storeAssistantMessage()`, which continues the paused row. The
+/// decided calls' results were recorded by [`record_approval_results`] before the run went on.
 pub(crate) async fn remember_resumed(
     state: &ConversationState,
-    approval_results: &[ToolResult],
     response: &crate::responses::AgentResponse,
     error: Option<&str>,
 ) -> laravel::Result<Option<String>> {
@@ -712,7 +726,6 @@ pub(crate) async fn remember_resumed(
         return Ok(None);
     };
     let store = store().await;
-    store.store_approval_results(&conversation_id, approval_results).await?;
     let participant = state.participant();
     let answer = StoredAnswer {
         agent: "",
@@ -749,33 +762,87 @@ fn decoded_steps(steps: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// `storeApprovalResults()`: the decided calls of the paused row get their results.
+/// The connection the conversation tables live on.
+fn conversations_connection() -> laravel::Result<db::Connection> {
+    match config::current().conversations.connection {
+        Some(connection) => db::connection(&connection),
+        None => db::default_connection(),
+    }
+}
+
+/// `pausedCallIds()`: the IDs of the row's calls still waiting for an approval decision.
+fn paused_call_ids(steps: &[Value]) -> Vec<String> {
+    steps
+        .iter()
+        .filter_map(|step| step["tool_calls"].as_array())
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|call| call.contains_key("approval_reason") && !call.contains_key("result"))
+        .filter_map(|call| call.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// `storeApprovalResults()`: in one transaction, locks the conversation's paused rows, picks the
+/// one whose pending calls the results answer, and gives those calls their results. Calls that
+/// already have a result keep it, and results that match no paused row fail with
+/// [`AiError::ApprovalMismatch`](crate::error::AiError::ApprovalMismatch), so overlapping
+/// resumes of one paused turn record it once.
 async fn db_store_approval_results(conversation_id: &str, approval_results: &[ToolResult]) -> laravel::Result<()> {
-    let Some((row_id, _, old_steps, _)) = paused_row(conversation_id).await? else {
+    if approval_results.is_empty() {
         return Ok(());
-    };
-    let mut steps = decoded_steps(&old_steps);
-    for step in &mut steps {
-        if let Some(calls) = step["tool_calls"].as_array_mut() {
-            for call in calls {
-                if let Some(result) = approval_results.iter().find(|result| call["id"] == json!(result.id)) {
-                    call["arguments"] = Value::Object(result.arguments.clone());
-                    call["result"] = result.result.clone();
-                    call["denied"] = json!(result.denied);
-                    call["failed"] = json!(result.failed);
+    }
+    let conversation_id = conversation_id.to_owned();
+    conversations_connection()?
+        .transaction(async |_| {
+            let paused: Vec<(String, String)> = messages()
+                .filter(col("conversation_id").eq(conversation_id.clone()))
+                .filter(col("role").eq("assistant"))
+                .filter(col("status").eq("paused"))
+                .order_by(col("id").desc())
+                .select([col("id"), col("steps")])
+                .lock_for_update()
+                .get()
+                .await?;
+            let matched = paused.into_iter().find_map(|(row_id, steps)| {
+                let steps = decoded_steps(&steps);
+                let pending = paused_call_ids(&steps);
+                approval_results
+                    .iter()
+                    .any(|result| pending.contains(&result.id))
+                    .then_some((row_id, steps))
+            });
+            let Some((row_id, mut steps)) = matched else {
+                return Err(crate::error::AiError::ApprovalMismatch(
+                    "The approval results do not match a paused conversation turn.".into(),
+                )
+                .into());
+            };
+            for step in &mut steps {
+                if let Some(calls) = step["tool_calls"].as_array_mut() {
+                    for call in calls {
+                        if call.get("result").is_some() {
+                            continue;
+                        }
+                        if let Some(result) = approval_results.iter().find(|result| call["id"] == json!(result.id)) {
+                            call["arguments"] = Value::Object(result.arguments.clone());
+                            call["result"] = result.result.clone();
+                            call["denied"] = json!(result.denied);
+                            call["failed"] = json!(result.failed);
+                        }
+                    }
                 }
             }
-        }
-    }
-    messages()
-        .filter(col("id").eq(row_id))
-        .update(
-            Values::new()
-                .set("steps", Value::Array(steps).to_string())
-                .set("updated_at", laravel::now().timestamp()),
-        )
-        .await?;
-    Ok(())
+            messages()
+                .filter(col("id").eq(row_id))
+                .update(
+                    Values::new()
+                        .set("steps", Value::Array(steps).to_string())
+                        .set("updated_at", laravel::now().timestamp()),
+                )
+                .await?;
+            Ok(())
+        })
+        .await
 }
 
 /// `resumePausedRow()`: the new steps are appended to the paused row, and its usage, content

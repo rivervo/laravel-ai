@@ -690,14 +690,10 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     }
     let agent_class = agent_name.clone();
     let resuming = decisions.is_some();
-    let remember = async |response: &mut AgentResponse,
-                          faked: bool,
-                          error: Option<&str>,
-                          approval_results: &[ToolResult]|
-           -> laravel::Result<()> {
+    let remember = async |response: &mut AgentResponse, faked: bool, error: Option<&str>| -> laravel::Result<()> {
         if let (Some(state), Some(turn)) = (agent.conversation(), turn.as_ref()) {
             response.conversation_id = if resuming {
-                crate::conversations::remember_resumed(state, approval_results, response, error).await?
+                crate::conversations::remember_resumed(state, response, error).await?
             } else {
                 crate::conversations::remember(
                     state,
@@ -716,7 +712,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
     };
 
     if !resuming && let Some(mut response) = fake_response::<A>(&prompt, schema.as_ref(), &invocation_id) {
-        remember(&mut response, true, None, &[]).await?;
+        remember(&mut response, true, None).await?;
         return Ok(response);
     }
 
@@ -767,6 +763,9 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
             // unless a call was rejected without a message for the model.
             let (results, should_continue) =
                 resolve_approvals(&tools, &mut messages, decisions, &invocation_id, &agent_name).await?;
+            // `storeApprovalResults()` runs before the provider is called again, so a second
+            // resume of the same paused turn fails here rather than answering it twice.
+            crate::conversations::record_approval_results(agent.conversation(), &results).await?;
             approval_results = results;
             if !should_continue {
                 let mut response = AgentResponse {
@@ -780,7 +779,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
                     pending_approvals,
                     approval_results: approval_results.clone(),
                 };
-                remember(&mut response, false, None, &approval_results).await?;
+                remember(&mut response, false, None).await?;
                 return Ok(response);
             }
         }
@@ -910,7 +909,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
                         pending_approvals: Vec::new(),
                         approval_results: Vec::new(),
                     };
-                    remember(&mut failed, false, Some(&error.to_string()), &approval_results).await?;
+                    remember(&mut failed, false, Some(&error.to_string())).await?;
                 }
                 return Err(error);
             }
@@ -982,7 +981,7 @@ async fn run_one<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<Age
         pending_approvals,
         approval_results: approval_results.clone(),
     };
-    remember(&mut response, false, None, &approval_results).await?;
+    remember(&mut response, false, None).await?;
     events::dispatch(AgentPrompted {
         invocation_id: invocation_id.clone(),
         prompt: prompt.clone(),
@@ -1236,7 +1235,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
                             pending_approvals: approvals,
                             approval_results: resumed.clone(),
                         };
-                        crate::conversations::remember_resumed(&state, &resumed, &answer, error.as_deref()).await?;
+                        crate::conversations::remember_resumed(&state, &answer, error.as_deref()).await?;
                     } else {
                         crate::conversations::remember_parts(
                             &state,
@@ -1370,6 +1369,7 @@ fn stream_prompt<A: Agent>(pending: PendingPrompt<'_, A>) -> laravel::Result<cra
         match &decisions {
             Some(decisions) => {
                 let (results, should_continue) = resolve_approvals(&tools, &mut messages, decisions, &id, &agent_name).await?;
+                crate::conversations::record_approval_results(state.as_ref(), &results).await?;
                 for result in &results {
                     let streamed = event(StreamEventKind::ToolResult {
                         successful: result.successful(),
