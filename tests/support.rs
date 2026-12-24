@@ -47,8 +47,10 @@ async fn decisions_are_yes_or_no_questions(_app: Application) -> laravel::Result
         FakeClassificationResponse::from(vec![("decision", Answer::Boolean { probability: 0.6 })]),
     ]);
 
-    assert!("Buy now!!!".decide("Is this spam?").await?);
-    assert!(!"Buy now".decide("Is this spam?").threshold(0.8).await?);
+    // Named by its trait: with laravel-rust's `ai` feature, `laravel::ai::AiText::decide` is in
+    // scope too.
+    assert!(AiStr::decide("Buy now!!!", "Is this spam?").await?);
+    assert!(!AiStr::decide("Buy now", "Is this spam?").threshold(0.8).await?);
     Ok(())
 }
 
@@ -69,9 +71,10 @@ async fn collections_pick_an_item(_app: Application) -> laravel::Result<()> {
     });
 
     let teams = [("billing", 1), ("tech", 2)];
-    let team = teams
-        .decide("Which team?", "My invoice is wrong", |team| team.0.to_owned())
-        .await?;
+    let team = AiCollection::decide(&teams[..], "Which team?", "My invoice is wrong", |team| {
+        team.0.to_owned()
+    })
+    .await?;
 
     assert_eq!(team, Some(("billing", 1)));
     Ok(())

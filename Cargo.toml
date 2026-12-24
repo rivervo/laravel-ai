@@ -1,6 +1,6 @@
 [package]
 name = "laravel-ai"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -21,6 +21,9 @@ postgres = ["laravel-rust/database-postgres"]
 mysql = ["laravel-rust/database-mysql"]
 ## Lets agents call the tools of a Laravel MCP server: `McpServerTool`.
 mcp = ["dep:laravel-mcp"]
+## Also turns on laravel-rust's own AI SDK (`laravel::ai`). Applications that use both turn on `ai`
+## on `laravel-rust` themselves; this feature exists so the crate is built and tested alongside it.
+framework-ai = ["laravel-rust/ai"]
 
 [dependencies]
 laravel-rust = { version = "0.5", default-features = false, features = ["database"] }

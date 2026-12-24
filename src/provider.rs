@@ -6,7 +6,9 @@ use laravel::foundation::ServiceProvider;
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 /// Registers the [`AiConfig`](crate::AiConfig) section, read from the environment like
-/// `config/ai.php`, the conversation migrations and the [console commands](crate::console):
+/// `config/ai.php`, the conversation migrations (unless
+/// [`ignore_migrations`](crate::AiConfig::ignore_migrations) turns them off) and the
+/// [console commands](crate::console):
 ///
 /// ```ignore
 /// use laravel_ai::AiServiceProvider;
@@ -25,8 +27,11 @@ impl ServiceProvider for AiServiceProvider {
     }
 
     fn register(&self, app: &mut laravel::container::Registrar) {
-        // The conversation tables, as PHP's package migration creates them.
-        app.migrations().add(migrations());
+        // The conversation tables, as PHP's package migration creates them, unless the
+        // application creates them itself (`AiConfig::ignore_migrations`).
+        if app.config().section::<crate::AiConfig>().registers_migrations {
+            app.migrations().add(migrations());
+        }
         // The `make:agent`, `make:tool`, `make:agent-middleware` and `agent:chat` commands.
         app.discover(env!("CARGO_CRATE_NAME"));
     }

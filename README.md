@@ -29,6 +29,7 @@
 - [Events](#events)
 - [Errors](#errors)
 - [Testing](#testing)
+- [Using alongside laravel::ai](#using-alongside-laravelai)
 - [Differences from PHP](#differences-from-php)
 - [License](#license)
 
@@ -408,6 +409,27 @@ Fakes belong to the test's application, so parallel tests don't see each other's
 ```shell
 cargo test --all-features
 ```
+
+## Using alongside laravel::ai
+
+laravel-rust 0.5 ships its own AI SDK, `laravel::ai`, behind its `ai` feature. It is a separate Rust API, not a port of PHP's `laravel/ai`; this crate keeps PHP's API. Both can be used in one application:
+
+- **Tables.** `laravel::ai::tables!()` creates `agent_conversations` and `agent_conversation_messages` with its own columns, the default names of this crate's tables. Give this crate's tables other names; its migration creates them under the configured names:
+
+  ```rust
+  use laravel_ai::AiConfig;
+
+  Application::configure()
+      .with_config(|config, _| {
+          let conversations = &mut config.section_mut::<AiConfig>().conversations;
+          conversations.conversations_table = "laravel_ai_conversations".into();
+          conversations.messages_table = "laravel_ai_conversation_messages".into();
+      })
+  ```
+
+  An application whose tables already exist, or that creates them in its own migrations, turns this crate's migrations off with `config.section_mut::<AiConfig>().ignore_migrations()`.
+- **Text and collection helpers.** With `ai` on, `laravel::prelude` brings in `laravel::ai`'s `AiText`, `AiSlice` and `AiEmbeddings`. `decide` and `to_audio` on text, and `decide` on a collection, then exist in both, and a method call is ambiguous (`E0034`) where `AiStr` or `AiCollection` is imported too. Name the trait: `AiStr::decide(text, "Is this spam?")`, `AiStr::to_audio(text)`, `AiCollection::decide(&items[..], question, input, by)`. The other helpers (`summarize`, `to_embeddings` on text, `rerank`) have no counterpart there.
+- **Everything else** has its own path: this crate's `laravel_ai::Agent`, `Tool` and `AiServiceProvider` don't clash with `laravel::ai::Agent` and the rest, which the prelude doesn't import.
 
 ## Differences from PHP
 

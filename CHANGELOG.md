@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
+## 0.6.1 — 2026-12-24
+
+- `AiConfig::ignore_migrations()` (`registers_migrations`) leaves the conversation tables to the application, for example next to laravel-rust's `laravel::ai::tables!()`, which creates tables with the same default names.
+- README: [Using alongside laravel::ai](README.md#using-alongside-laravelai), on the table names and calling `AiStr::decide(..)` by its trait where `laravel::ai`'s `AiText` is in scope too.
+- A `framework-ai` feature turns on laravel-rust's `ai` feature, so the crate is built and tested next to `laravel::ai`.
+
 ## 0.6.0 — 2026-12-24
 
 - Requires laravel-rust 0.5 (`laravel-rust = "0.5"`). The crate uses none of the APIs 0.5 changed, so its code doesn't change. Applications on laravel-rust 0.4 keep using 0.5.x. The `mcp` feature uses laravel-mcp 0.6 (`laravel-mcp = "0.6"`), its release for laravel-rust 0.5 (rivervo/laravel-mcp#5). Support for laravel-rust 0.5 by @tpharaoh (#7). Applications follow the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/v0.5.0/docs/upgrade.md).

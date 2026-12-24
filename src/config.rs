@@ -67,12 +67,26 @@ pub struct AiConfig {
     /// config file doesn't list it.
     pub conversations: Conversations,
 
+    /// Whether [`AiServiceProvider`](crate::AiServiceProvider) registers the conversation
+    /// migrations. See [`ignore_migrations`](Self::ignore_migrations).
+    #[section(default = true)]
+    pub registers_migrations: bool,
+
     /// Limits on fetching remote files: `ai.remote_files`, which Laravel AI reads although its
     /// config file doesn't list it.
     pub remote_files: RemoteFiles,
 
     #[doc(hidden)]
     pub __state: AiState,
+}
+
+impl AiConfig {
+    /// Don't register the conversation migrations, so the application creates the tables itself,
+    /// such as next to `laravel::ai::tables!()`, which creates tables with the same default names.
+    pub fn ignore_migrations(&mut self) -> &mut Self {
+        self.registers_migrations = false;
+        self
+    }
 }
 
 /// The `ai.caching` settings.
