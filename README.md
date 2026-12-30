@@ -412,7 +412,7 @@ cargo test --all-features
 
 ## Using alongside laravel::ai
 
-laravel-rust 0.5 ships its own AI SDK, `laravel::ai`, behind its `ai` feature. It is a separate Rust API, not a port of PHP's `laravel/ai`; this crate keeps PHP's API. Both can be used in one application:
+Since 0.5, laravel-rust ships its own AI SDK, `laravel::ai`, behind its `ai` feature. It is a separate Rust API, not a port of PHP's `laravel/ai`; this crate keeps PHP's API. Both can be used in one application:
 
 - **Tables.** `laravel::ai::tables!()` creates `agent_conversations` and `agent_conversation_messages` with its own columns, the default names of this crate's tables. Give this crate's tables other names; its migration creates them under the configured names:
 

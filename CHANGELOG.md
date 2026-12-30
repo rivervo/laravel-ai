@@ -4,6 +4,10 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-30
+
+- Requires laravel-rust 0.7 (`laravel-rust = "0.7"`) and, with the `mcp` feature, laravel-mcp 0.7 (`laravel-mcp = "0.7"`, its release for laravel-rust 0.7). No code changes: the crate has its own provider gateway and types (`StepResponse`, `Step`, stream events), so the new fields 0.6 added to `laravel::ai`'s types don't touch it, and 0.7's file references in `laravel::ai`'s stored conversations and its `Attachment::from_url` error apply to `laravel::ai` only. Next to `laravel::ai` nothing changed since 0.6.1: `laravel::ai::tables!()` still creates `agent_conversations` and `agent_conversation_messages`, and the prelude brings in the same traits. Applications on laravel-rust 0.5 keep using 0.6.x. Applications follow the [laravel-rust upgrade guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md) (sections 0.6.0 and 0.7.0).
+
 ## 0.6.1 — 2026-12-24
 
 - `AiConfig::ignore_migrations()` (`registers_migrations`) leaves the conversation tables to the application, for example next to laravel-rust's `laravel::ai::tables!()`, which creates tables with the same default names.
